@@ -84,7 +84,7 @@ enum Scanner {
     private static let protectedPatterns = [
         "visual studio code.app", "/electron", "cursor.app", "windsurf.app",
         "claude-code", ".claude/local", "anthropic-ai/claude", "mcp-server", "mcp_server",
-        "portkiller", "/applications/claude.app", "language_server", "languageserver",
+        "/mcp@", "-mcp", "portkiller", "/applications/claude.app", "language_server", "languageserver",
         "copilot", "tsserver", "figma_agent"
     ]
 
@@ -111,6 +111,7 @@ enum Scanner {
         ("jest",              "Jest",           "checkmark.seal.fill"),
         ("playwright",        "Playwright",     "theatermasks.fill"),
         ("cypress",           "Cypress",        "theatermasks.fill"),
+        ("serverless",        "Serverless",     "cloud.fill"),
         ("vite",              "Vite",           "bolt.fill"),
         ("webpack",           "Webpack",        "shippingbox.fill"),
         ("rollup",            "Rollup",         "shippingbox.fill"),
@@ -170,17 +171,25 @@ enum Scanner {
         "login", "tmux", "screen", "ssh", "sudo", "env", "xargs"
     ]
 
+    /// Same problem as shells: a compile job names half the project in its include paths, so an
+    /// iOS build would otherwise show up as one "React Native" row per file being compiled.
+    private static let compilerNames: Set<String> = [
+        "clang", "clang++", "cc", "c++", "gcc", "g++", "ld", "swiftc", "swift-frontend", "rustc"
+    ]
+
     private static let runtimeNames: Set<String> = [
         "node", "bun", "deno", "ruby", "php", "java", "go", "cargo", "dotnet", "elixir", "erl"
     ]
 
     private static func isShell(_ command: String) -> Bool {
-        shellNames.contains(exeName(command))
+        let exe = exeName(command)
+        return shellNames.contains(exe) || compilerNames.contains(exe)
     }
 
     /// Index of the first matching rule — i.e. how specific the match is. Lower wins.
     private static func ruleIndex(_ command: String) -> Int? {
-        let c = command.lowercased()
+        // Metro, Next and webpack all farm work out to jest-worker: that doesn't make them Jest.
+        let c = command.lowercased().replacingOccurrences(of: "jest-worker", with: "")
         if isShell(command) || notDevPatterns.contains(where: c.contains) { return nil }
         return rules.firstIndex { c.contains($0.0) }
     }
@@ -245,28 +254,43 @@ enum Scanner {
         while let row = byPid[walk], row.ppid > 1 { ownAncestors.insert(row.ppid); walk = row.ppid }
 
         // A process is interesting if it looks like a dev tool or is listening on a port.
+        var dev: Set<Int32> = []
         var interesting: Set<Int32> = []
-        for row in rows where classify(row.command).isDev || ports[row.pid] != nil {
-            interesting.insert(row.pid)
+        for row in rows {
+            let isDev = classify(row.command).isDev
+            if isDev { dev.insert(row.pid) }
+            if isDev || ports[row.pid] != nil { interesting.insert(row.pid) }
         }
 
-        // Roll each interesting process up to its topmost interesting ancestor:
-        // `npm run dev` -> `next-server` collapses into a single entry.
+        // Roll each interesting process up to its topmost dev ancestor, whatever sits in between:
+        // `pnpm dev` -> `sh -c` -> `next-server` collapses into a single entry. An app holding a
+        // port only claims what it spawned directly, and once the chain has left that direct line
+        // nothing climbs past an editor or Claude: a server in VS Code's terminal is its own entry.
         func root(of pid: Int32) -> Int32 {
+            var top = pid
             var current = pid
-            while let row = byPid[current], row.ppid > 1, interesting.contains(row.ppid) {
-                current = row.ppid
+            var direct = true
+            while let row = byPid[current], row.ppid > 1, let parent = byPid[row.ppid] {
+                let protected = isProtected(parent.command)
+                if !direct && protected { break }
+                if (dev.contains(parent.pid) && !protected) || (direct && interesting.contains(parent.pid)) {
+                    top = parent.pid
+                }
+                direct = direct && interesting.contains(parent.pid)
+                current = parent.pid
             }
-            return current
+            return top
         }
         let roots = Set(interesting.map(root(of:)))
 
+        // Stops at other roots: a process belongs to one row, or its CPU, memory and ports count
+        // twice and killing the outer row takes down an entry still listed on its own.
         func descendants(of pid: Int32) -> [Int32] {
             var out: [Int32] = []
-            var stack = children[pid] ?? []
+            var stack = (children[pid] ?? []).filter { !roots.contains($0) }
             while let next = stack.popLast() {
                 out.append(next)
-                stack.append(contentsOf: children[next] ?? [])
+                stack.append(contentsOf: (children[next] ?? []).filter { !roots.contains($0) })
             }
             return out
         }

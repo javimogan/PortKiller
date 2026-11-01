@@ -62,11 +62,12 @@ still kill them one at a time.
 
 | Action | What it does |
 |---|---|
-| Click a row | Selects it. Click again to deselect, click more rows for several |
-| The red button | `Kill all` with nothing selected, `Kill Next.js · 1.0 GB` once something is |
-| Chevron on the left | Expands the full command line |
+| Click a row | Selects it. Click again to deselect, click more rows for several. In **Apps**, selects every instance |
+| The red button | `Kill all` with nothing selected, `Kill Next.js · 1.0 GB` once something is. Acts only on what the current tab and search are showing |
+| Chevron on the left | Expands the details, or an app's instances |
 | `×` on the right | Kills that entry without selecting it |
 | Port badge | Opens `http://localhost:PORT` |
+| Folder in the details | Shows it in Finder |
 
 ## How it works
 

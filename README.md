@@ -107,7 +107,7 @@ of `MenuView.swift`.
 
 ```bash
 .build/release/PortKiller --list    # prints what the menu would show
-./release.sh 1.1                    # drag-to-Applications DMG in dist/
+./release.sh 1.2                    # drag-to-Applications DMG in dist/
 ```
 
 `release.sh` signs with the **Developer ID Application** certificate, notarises the app,

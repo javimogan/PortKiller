@@ -13,8 +13,11 @@ enum Demo {
               ports: [3000], cpu: 34.2, ram: 1_180, children: 4,
               command: "node /Users/you/Code/acme-storefront/node_modules/.bin/next dev --turbo"),
         group(pid: 90_002, label: "Vite", icon: "bolt.fill", project: "acme-design-system",
-              ports: [5173], cpu: 12.6, ram: 618, children: 2,
+              ports: [5173], exposed: [5173], cpu: 12.6, ram: 618, children: 2,
               command: "node /Users/you/Code/acme-design-system/node_modules/.bin/vite --host"),
+        group(pid: 90_007, label: "Vite", icon: "bolt.fill", project: "acme-admin",
+              ports: [5174], cpu: 6.3, ram: 344, children: 2,
+              command: "node /Users/you/Code/acme-admin/node_modules/.bin/vite --port 5174"),
         group(pid: 90_003, label: "Storybook", icon: "book.fill", project: "acme-design-system",
               ports: [6006], cpu: 4.1, ram: 402, children: 1,
               command: "node /Users/you/Code/acme-design-system/node_modules/.bin/storybook dev -p 6006"),
@@ -27,24 +30,31 @@ enum Demo {
         group(pid: 90_006, label: "Postgres", icon: "cylinder.fill", project: nil,
               ports: [5432], cpu: 0.8, ram: 190, children: 0,
               command: "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16"),
+        // Not a dev tool: only the Ports tab and "Show all" list it.
+        group(pid: 90_008, label: "ControlCenter", icon: "app.dashed", project: nil,
+              ports: [5000, 7000], exposed: [5000, 7000], cpu: 0.1, ram: 41, children: 0,
+              command: "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+              appBundle: "/System/Library/CoreServices/ControlCenter.app", isDev: false),
     ]
 
     private static func group(pid: Int32, label: String, icon: String, project: String?,
-                              ports: [Int], cpu: Double, ram: Double, children: Int,
-                              command: String) -> ProcGroup {
+                              ports: [Int], exposed: Set<Int> = [], cpu: Double, ram: Double,
+                              children: Int, command: String, appBundle: String? = nil,
+                              isDev: Bool = true) -> ProcGroup {
         ProcGroup(
             id: pid,
             label: label,
             icon: icon,
-            appBundle: nil,
+            appBundle: appBundle,
             command: command,
             cwd: project.map { "/Users/you/Code/\($0)" },
             ports: ports,
+            exposedPorts: exposed,
             cpu: cpu,
             rssMB: ram,
             pids: Array(pid...(pid + Int32(children))),
             isProtected: false,
-            isDev: true
+            isDev: isDev
         )
     }
 }

@@ -41,10 +41,11 @@ enum Scanner {
         }
     }
 
-    /// pid -> listening TCP ports.
-    static func listeningPorts() -> [Int32: [Int]] {
+    /// pid -> listening TCP ports, plus which of those ports aren't bound to loopback only.
+    static func listeningPorts() -> (byPid: [Int32: [Int]], exposed: Set<Int>) {
         let out = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
         var result: [Int32: Set<Int>] = [:]
+        var exposed: Set<Int> = []
         var current: Int32?
         for line in out.split(separator: "\n") {
             switch line.first {
@@ -55,10 +56,12 @@ enum Scanner {
                 guard let colon = name.lastIndex(of: ":"),
                       let port = Int(name[name.index(after: colon)...]) else { continue }
                 result[pid, default: []].insert(port)
+                let host = name[..<colon]
+                if !host.hasPrefix("127.") && host != "[::1]" { exposed.insert(port) }
             default: continue
             }
         }
-        return result.mapValues { $0.sorted() }
+        return (result.mapValues { $0.sorted() }, exposed)
     }
 
     /// Working directory of the given pids, in one `lsof` call.
@@ -243,7 +246,7 @@ enum Scanner {
     static func scan() -> [ProcGroup] {
         if Demo.isEnabled { return Demo.groups }
         let rows = processes()
-        let ports = listeningPorts()
+        let (ports, exposed) = listeningPorts()
         let byPid = Dictionary(uniqueKeysWithValues: rows.map { ($0.pid, $0) })
         var children: [Int32: [Int32]] = [:]
         for row in rows { children[row.ppid, default: []].append(row.pid) }
@@ -319,6 +322,8 @@ enum Scanner {
                 info.label = bundleName(bundle)
             }
 
+            let treePorts = Set(tree.flatMap { ports[$0] ?? [] })
+
             groups.append(ProcGroup(
                 id: rootPid,
                 label: info.label,
@@ -326,7 +331,8 @@ enum Scanner {
                 appBundle: info.isDev ? nil : bundle,
                 command: row.command,
                 cwd: nil,
-                ports: Array(Set(tree.flatMap { ports[$0] ?? [] })).sorted(),
+                ports: treePorts.sorted(),
+                exposedPorts: treePorts.intersection(exposed),
                 cpu: members.reduce(0) { $0 + $1.cpu },
                 rssMB: members.reduce(0) { $0 + $1.rssKB } / 1024,
                 pids: tree,

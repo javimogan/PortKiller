@@ -42,21 +42,32 @@ outright, so you can still change your mind from the Trash.
 
 ## What it shows
 
+Three tabs over the same scan, plus a search box that filters by name, project, port or PID:
+
+- **Processes** — one row per running thing
+- **Apps** — every copy of a tool together: three Vite projects are one row with three
+  instances, which you can kill together or one at a time
+- **Ports** — every port your user holds, sorted by number, with who owns it. This is the one
+  for "address already in use", so it also lists what **Show all** would hide
+
 Each row is a **process tree**, not a process: `pnpm dev` and the `next-server` it spawned
 are one "Next.js" entry, and killing it takes the children with it.
 
 - **Name** — Next.js, Vite, Astro, Storybook, Postgres, Docker… read off the command line
 - **Project** — the process's working directory
-- **Ports** — click one to open `http://localhost:PORT`
+- **Ports** — click one to open `http://localhost:PORT`. Orange with a globe means it's open to
+  your network; blue means only this Mac can connect
 - **CPU and memory** — summed across the tree; the header shows the whole machine
-- **`+N`** — how many child processes go down with it
+- **Details** — the chevron shows the PID, how many child processes go down with it, the folder
+  and the full command
 
 Apps that live in a `.app` show their real macOS icon; dev tools, which the system has no
 icon for, get their brand colour instead.
 
 Only processes owned by your user are listed — root daemons can't be killed anyway. Your
 editor, Claude and MCP servers are marked 🔒 and left out of **Kill all**, though you can
-still kill them one at a time.
+still kill them one at a time from **Processes** with **Show all** on. The **Ports** tab, which
+lists them whatever that checkbox says, has no **Kill all** and no `×` on those rows.
 
 ## Interacting
 
@@ -72,9 +83,10 @@ still kill them one at a time.
 ## How it works
 
 **Finding things** — `lsof` for listening ports, `ps` for the process tree, then every
-interesting process is rolled up to its topmost interesting ancestor so a dev server and its
-wrapper collapse into one row. Shells are never anchors: they repeat the whole command line
-in their own arguments and would swallow the tree.
+interesting process is rolled up to its topmost dev ancestor so a dev server and its wrappers
+collapse into one row, and each process counts towards one row only. Shells and compilers are
+never anchors: they repeat the whole command line or the project's paths in their own arguments
+and would swallow the tree.
 
 **Killing** — `SIGTERM` to the whole tree, deepest child first. Anything still alive 2.5s
 later gets `SIGKILL`.

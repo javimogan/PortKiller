@@ -3,30 +3,36 @@ import SwiftUI
 struct MenuView: View {
     @EnvironmentObject var state: AppState
     @State private var confirmKillAll = false
+    @State private var listHeight: CGFloat = 240
 
     var body: some View {
         VStack(spacing: 0) {
             header
+            toolbar
             Divider()
             content
             Divider()
             footer
         }
-        .frame(width: 420)
+        .frame(width: 460)
         .animation(.easeOut(duration: 0.15), value: state.selection)
         // Opening the panel hands keyboard focus to the first focusable control, which then wears
         // the accent-coloured focus ring as if it were selected. Nobody tabs through a menu bar
         // popover, so drop the ring rather than let it sit on the refresh button.
         .focusEffectDisabled()
         .onAppear { state.startPolling() }
-        .onDisappear { state.stopPolling() }
+        .onDisappear {
+            state.stopPolling()
+            // A search left behind would make the list look short the next time it's opened.
+            state.search = ""
+        }
     }
 
     // MARK: - Header
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text("Running processes")
+            Text("PortKiller")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
             // The whole machine, not just the rows below: that is what drains the battery.
@@ -46,38 +52,118 @@ struct MenuView: View {
             .help("Refresh")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Tabs and search
+
+    private func count(of tab: ListTab) -> Int {
+        switch tab {
+        case .processes: state.visible.count
+        case .apps: state.apps.count
+        case .ports: state.portEntries.count
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 8) {
+            Picker("View", selection: $state.tab) {
+                ForEach(ListTab.allCases) { tab in
+                    Text("\(tab.title) \(count(of: tab))").tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                TextField("Name, project, port…", text: $state.search)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                if !state.search.isEmpty {
+                    Button {
+                        state.search = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .pointerCursor()
+                    .help("Clear search")
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 9)
     }
 
     // MARK: - List
 
     @ViewBuilder
     private var content: some View {
-        if state.visible.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "moon.zzz.fill")
-                    .font(.system(size: 22))
-                    .foregroundStyle(.tertiary)
-                Text("Nothing running")
-                    .font(.system(size: 12, weight: .medium))
-                Text("Your battery thanks you")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+        switch state.tab {
+        case .processes:
+            list(isEmpty: state.visible.isEmpty) {
+                ForEach(state.visible) { group in
+                    ProcessRow(group: group)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 34)
+        case .apps:
+            list(isEmpty: state.apps.isEmpty) {
+                ForEach(state.apps) { app in
+                    AppRow(app: app)
+                }
+            }
+        case .ports:
+            list(isEmpty: state.portEntries.isEmpty) {
+                ForEach(state.portEntries) { entry in
+                    PortRow(entry: entry)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func list<Rows: View>(isEmpty: Bool, @ViewBuilder rows: () -> Rows) -> some View {
+        if isEmpty {
+            emptyState
         } else {
+            // A ScrollView asks for almost no height of its own, so left alone the panel shrinks to
+            // about three rows. Measuring the rows lets it grow with them, up to the cap.
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(state.visible) { group in
-                        ProcessRow(group: group)
-                    }
+                    rows()
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 6)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
             }
-            .frame(maxHeight: 480)
+            .frame(height: min(listHeight, 480))
         }
+    }
+
+    private var emptyState: some View {
+        let searching = !state.search.isEmpty
+        return VStack(spacing: 6) {
+            Image(systemName: searching ? "magnifyingglass" : "moon.zzz.fill")
+                .font(.system(size: 22))
+                .foregroundStyle(.tertiary)
+            Text(searching ? "No matches" : state.tab == .ports ? "No open ports" : "Nothing running")
+                .font(.system(size: 12, weight: .medium))
+            Text(searching ? "Nothing here matches “\(state.search)”" : "Your battery thanks you")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 34)
     }
 
     // MARK: - Footer
@@ -91,26 +177,38 @@ struct MenuView: View {
     }
 
     private var killHelp: String {
-        guard !state.selection.isEmpty else { return "Kill everything listed, except protected entries" }
+        guard !state.selected.isEmpty else { return "Kill everything listed, except protected entries" }
         let cpu = state.selectedCPU
         let cpuPart = cpu >= 0.5 ? String(format: ", %.0f%% CPU", cpu) : ""
         return "Frees \(memoryText(state.selectedRAM))\(cpuPart)"
     }
 
+    /// The Ports tab lists system processes whatever "Show all" says, so "Kill all" stays out of
+    /// it. Selecting rows there still works.
+    private var offersKillAll: Bool {
+        state.tab != .ports && !state.killable.isEmpty
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
-            Toggle("Show all", isOn: $state.showAll)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
-                .pointerCursor()
-                .help("Includes system and editor processes that merely hold a port")
+            if state.tab == .ports {
+                Text("Every port your user holds")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                Toggle("Show all", isOn: $state.showAll)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .pointerCursor()
+                    .help("Includes system and editor processes that merely hold a port")
+            }
 
             Spacer()
 
-            if !state.killable.isEmpty || !state.selection.isEmpty {
+            if offersKillAll || !state.selected.isEmpty {
                 Button(killTitle) {
                     // An explicit selection needs no confirmation; wiping the whole list does.
-                    if !state.selection.isEmpty {
+                    if !state.selected.isEmpty {
                         state.killSelected()
                     } else if confirmKillAll {
                         state.killAll()
@@ -156,111 +254,320 @@ struct MenuView: View {
 
 struct ProcessRow: View {
     let group: ProcGroup
+    /// Inside an Apps row, where the name and icon are already on the line above.
+    var nested = false
     @EnvironmentObject var state: AppState
     @State private var hovering = false
     @State private var expanded = false
 
-    private var isSelected: Bool { state.selection.contains(group.id) }
-
-    private var rowBackground: Color {
-        if isSelected { return Color.accentColor.opacity(0.16) }
-        return hovering ? Color.primary.opacity(0.06) : .clear
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                // Disclosure arrow on the left, where macOS puts it, so it reads as "expand"
-                // and not as an action competing with the kill button on the right.
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: 12, height: 12)
-                }
-                .buttonStyle(.plain)
-                .pointerCursor()
-                .help(expanded ? "Hide command" : "Show command")
+                DisclosureChevron(expanded: $expanded, what: "details")
 
-                GroupIcon(group: group)
+                if !nested { GroupIcon(group: group) }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(group.label)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                        if let project = group.project {
-                            Text(project)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        if group.isProtected {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 8))
-                                .foregroundStyle(.tertiary)
-                                .help("Protected: your editor, Claude, or PortKiller itself")
-                        }
+                VStack(alignment: .leading, spacing: 4) {
+                    if nested {
+                        RowTitle(title: group.project ?? "PID \(group.id)", subtitle: nil,
+                                 isProtected: group.isProtected)
+                    } else {
+                        RowTitle(title: group.label, subtitle: group.project,
+                                 isProtected: group.isProtected)
                     }
-                    HStack(spacing: 4) {
-                        ForEach(group.ports, id: \.self) { port in
-                            PortBadge(port: port)
-                        }
-                        Text(String(format: "%.0f%%", group.cpu))
-                            .foregroundStyle(cpuTint(group.cpu))
-                        Text(memoryText(group.rssMB))
-                            .foregroundStyle(.secondary)
-                        if group.childCount > 0 {
-                            Text("+\(group.childCount)")
-                                .foregroundStyle(.tertiary)
-                                .help("\(group.childCount) child processes, killed along with it")
-                        }
-                    }
-                    .font(.system(size: 10, design: .rounded))
+                    PortList(ports: group.ports, exposed: group.exposedPorts)
                 }
+                .layoutPriority(1)
 
                 Spacer(minLength: 4)
+                GroupStats(cpu: group.cpu, rssMB: group.rssMB)
 
-                Button {
+                KillButton(help: "Kill \(group.label) (PID \(group.id))", hovering: hovering) {
                     state.kill(group)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(hovering ? Color.red : Color.secondary.opacity(0.5))
                 }
-                .buttonStyle(.plain)
-                .pointerCursor()
-                .help("Kill \(group.label) (PID \(group.id))")
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
 
             if expanded {
-                Text(group.command)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(4)
-                    .padding(.leading, 50)
+                GroupDetails(group: group)
+                    .padding(.leading, nested ? 28 : 50)
                     .padding(.trailing, 10)
                     .padding(.bottom, 7)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(rowBackground, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : .clear, lineWidth: 1)
-        )
-        // Without an explicit shape the empty space and the Spacer aren't hit-tested, so hover
-        // only fires over the text itself.
-        .contentShape(RoundedRectangle(cornerRadius: 7))
-        .onHover { hovering = $0 }
+        .modifier(RowChrome(isSelected: state.selection.contains(group.id), hovering: $hovering) {
+            state.toggleSelection(group.id)
+        })
+    }
+}
+
+/// Everything a row knows but has no room to show.
+struct GroupDetails: View {
+    let group: ProcGroup
+
+    private var processText: String {
+        switch group.childCount {
+        case 0: "PID \(group.id)"
+        case 1: "PID \(group.id), 1 child process killed along with it"
+        default: "PID \(group.id), \(group.childCount) child processes killed along with it"
+        }
+    }
+
+    var body: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 4) {
+            GridRow {
+                caption("Process")
+                Text(processText)
+            }
+            if let cwd = group.cwd {
+                GridRow {
+                    caption("Folder")
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: cwd)
+                    } label: {
+                        Text(cwd).lineLimit(2).multilineTextAlignment(.leading)
+                    }
+                    .buttonStyle(.plain)
+                    .pointerCursor()
+                    .help("Show in Finder")
+                }
+            }
+            GridRow {
+                caption("Command")
+                HStack(alignment: .top, spacing: 6) {
+                    Text(group.command)
+                        .textSelection(.enabled)
+                        .lineLimit(4)
+                    Spacer(minLength: 0)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(group.command, forType: .string)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .buttonStyle(.plain)
+                    .pointerCursor()
+                    .help("Copy command")
+                }
+            }
+        }
+        .font(.system(size: 10, design: .monospaced))
+        .foregroundStyle(.secondary)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.tertiary)
+            .gridColumnAlignment(.trailing)
+    }
+}
+
+// MARK: - Row parts
+
+/// Hover and selection highlight, shared by the rows of every tab.
+struct RowChrome: ViewModifier {
+    let isSelected: Bool
+    @Binding var hovering: Bool
+    let action: () -> Void
+
+    private var background: Color {
+        if isSelected { return Color.accentColor.opacity(0.16) }
+        return hovering ? Color.primary.opacity(0.06) : .clear
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background(background, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : .clear, lineWidth: 1)
+            )
+            // Without an explicit shape the empty space and the Spacer aren't hit-tested, so hover
+            // only fires over the text itself.
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .onHover { hovering = $0 }
+            .pointerCursor()
+            .onTapGesture(perform: action)
+    }
+}
+
+/// On the left, where macOS puts it, so it reads as "expand" and not as an action competing with
+/// the kill button on the right.
+struct DisclosureChevron: View {
+    @Binding var expanded: Bool
+    let what: String
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+        } label: {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+                .frame(width: 12, height: 12)
+        }
+        .buttonStyle(.plain)
         .pointerCursor()
-        .onTapGesture { state.toggleSelection(group.id) }
+        .help(expanded ? "Hide \(what)" : "Show \(what)")
+    }
+}
+
+struct RowTitle: View {
+    let title: String
+    let subtitle: String?
+    let isProtected: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if isProtected {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.tertiary)
+                    .help("Protected: your editor, Claude, or PortKiller itself")
+            }
+        }
+    }
+}
+
+struct PortList: View {
+    let ports: [Int]
+    let exposed: Set<Int>
+
+    var body: some View {
+        if ports.isEmpty {
+            Text("No open ports")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        } else {
+            FlowLayout(spacing: 4) {
+                ForEach(ports, id: \.self) { port in
+                    PortBadge(port: port, exposed: exposed.contains(port))
+                }
+            }
+        }
+    }
+}
+
+/// Stacked and right-aligned, so the numbers line up down the list and can be compared at a glance.
+struct GroupStats: View {
+    let cpu: Double
+    let rssMB: Double
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text(String(format: "%.0f%%", cpu))
+                .foregroundStyle(cpuTint(cpu))
+            Text(memorySize(rssMB))
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 10, design: .rounded))
+        .monospacedDigit()
+        .frame(minWidth: 46, alignment: .trailing)
+        .help("\(String(format: "%.0f%%", cpu)) CPU, \(memoryText(rssMB)) of memory")
+    }
+}
+
+struct KillButton: View {
+    let help: String
+    let hovering: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(hovering ? Color.red : Color.secondary.opacity(0.5))
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+        .help(help)
+    }
+}
+
+/// Wraps onto new lines instead of squeezing: a process can hold more ports than a row has room for.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let origins = arrange(subviews, width: bounds.width).origins
+        for (subview, origin) in zip(subviews, origins) {
+            subview.place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
+                          proposal: .unspecified)
+        }
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (origins: [CGPoint], size: CGSize) {
+        var origins: [CGPoint] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            origins.append(CGPoint(x: x, y: y))
+            widest = max(widest, x + size.width)
+            lineHeight = max(lineHeight, size.height)
+            x += size.width + spacing
+        }
+        return (origins, CGSize(width: widest, height: y + lineHeight))
+    }
+}
+
+func openPort(_ port: Int) {
+    if let url = URL(string: "http://localhost:\(port)") { NSWorkspace.shared.open(url) }
+}
+
+struct PortBadge: View {
+    let port: Int
+    let exposed: Bool
+    var large = false
+
+    private var tint: Color { exposed ? .orange : .accentColor }
+
+    var body: some View {
+        Button {
+            openPort(port)
+        } label: {
+            HStack(spacing: 3) {
+                if exposed {
+                    Image(systemName: "network")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                Text(":\(String(port))")
+                    .font(.system(size: large ? 13 : 11, weight: .semibold, design: .monospaced))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, large ? 2 : 1)
+            .background(tint.opacity(0.15), in: Capsule())
+            .foregroundStyle(tint)
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+        .help(exposed
+              ? "Open http://localhost:\(port). Other devices on your network can reach this port too"
+              : "Open http://localhost:\(port)")
     }
 }
 
@@ -348,6 +655,7 @@ private let brandTints: [String: Color] = [
     "tsx": Color(hex: 0x3178C6), "Expo": Color(hex: 0x4630EB),
     "React Native": Color(hex: 0x61DAFB), "Metro": Color(hex: 0x61DAFB),
     "Wrangler": Color(hex: 0xF38020), "Cloudflare": Color(hex: 0xF38020),
+    "Serverless": Color(hex: 0xFD5750),
     "ngrok": Color(hex: 0x5C6AC4), "Firebase": Color(hex: 0xFFA000),
     "Supabase": Color(hex: 0x3ECF8E), "Sanity": Color(hex: 0xF03E2F),
     "Prisma": Color(hex: 0x5A67D8), "Drizzle": Color(hex: 0xC5F74F),
@@ -367,25 +675,6 @@ private let brandTints: [String: Color] = [
 
 func brandTint(_ label: String) -> Color { brandTints[label] ?? .accentColor }
 
-struct PortBadge: View {
-    let port: Int
-
-    var body: some View {
-        Button {
-            if let url = URL(string: "http://localhost:\(port)") { NSWorkspace.shared.open(url) }
-        } label: {
-            Text(":\(port)")
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.accentColor.opacity(0.15), in: Capsule())
-                .foregroundStyle(Color.accentColor)
-        }
-        .buttonStyle(.plain)
-        .pointerCursor()
-        .help("Open http://localhost:\(port)")
-    }
-}
 
 struct Chip: View {
     let text: String

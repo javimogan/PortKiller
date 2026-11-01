@@ -13,33 +13,87 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(showAll, forKey: "showAll") }
     }
 
+    @Published var tab = ListTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .processes {
+        didSet { UserDefaults.standard.set(tab.rawValue, forKey: "tab") }
+    }
+    @Published var search = ""
+
     private var timer: Timer?
 
     @Published var selection: Set<Int32> = []
 
-    var visible: [ProcGroup] { showAll ? groups : groups.filter { $0.isDev && !$0.isProtected } }
+    var visible: [ProcGroup] {
+        (showAll ? groups : groups.filter { $0.isDev && !$0.isProtected }).filter(matchesSearch)
+    }
     var totalCPU: Double { visible.reduce(0) { $0 + $1.cpu } }
     var totalRAM: Double { visible.reduce(0) { $0 + $1.rssMB } }
     var killable: [ProcGroup] { visible.filter { !$0.isProtected } }
 
-    var selected: [ProcGroup] { visible.filter { selection.contains($0.id) } }
+    /// Heaviest first, and by memory rather than CPU: CPU moves on every refresh, and rows that
+    /// swap places every 3 seconds can't be clicked.
+    var apps: [AppEntry] {
+        Dictionary(grouping: visible, by: \.label)
+            .map { AppEntry(label: $0.key, instances: $0.value) }
+            .sorted {
+                if $0.instances[0].isDev != $1.instances[0].isDev { return $0.instances[0].isDev }
+                if $0.rssMB != $1.rssMB { return $0.rssMB > $1.rssMB }
+                return $0.label < $1.label
+            }
+    }
+
+    /// Ignores "Show all" on purpose. This tab answers "who is on port 5000?", and the answer may
+    /// well be a system process that isn't a dev tool.
+    var portEntries: [PortEntry] {
+        let query = searchQuery
+        return groups
+            .flatMap { group in group.ports.map { PortEntry(port: $0, group: group) } }
+            .filter { query.isEmpty || String($0.port).contains(query) || groupMatches($0.group, query) }
+            .sorted { ($0.port, $0.group.id) < ($1.port, $1.group.id) }
+    }
+
+    /// What the current tab has on screen, which is all a selection may act on: nothing gets
+    /// killed from behind a search or from a tab you're no longer looking at.
+    var listed: [ProcGroup] {
+        guard tab == .ports else { return visible }
+        let ids = Set(portEntries.map(\.group.id))
+        return groups.filter { ids.contains($0.id) }
+    }
+
+    var selected: [ProcGroup] { listed.filter { selection.contains($0.id) } }
     var selectedCPU: Double { selected.reduce(0) { $0 + $1.cpu } }
     var selectedRAM: Double { selected.reduce(0) { $0 + $1.rssMB } }
+
+    private var searchQuery: String {
+        search.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private func groupMatches(_ group: ProcGroup, _ query: String) -> Bool {
+        group.label.lowercased().contains(query)
+            || group.project?.lowercased().contains(query) == true
+            || String(group.id).contains(query)
+    }
+
+    private func matchesSearch(_ group: ProcGroup) -> Bool {
+        let query = searchQuery
+        return query.isEmpty || groupMatches(group, query)
+            || group.ports.contains { String($0).contains(query) }
+    }
 
     func toggleSelection(_ id: Int32) {
         if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
     }
 
-    func killSelected() {
-        let targets = selected
-        for group in targets { Scanner.kill(pids: group.pids) }
-        let ids = Set(targets.map(\.id))
-        groups.removeAll { ids.contains($0.id) }
-        selection.subtract(ids)
-        Task {
-            try? await Task.sleep(for: .seconds(3))
-            self.refresh()
+    /// All-or-nothing, for selecting an app with several instances in one click.
+    func toggleSelection(_ ids: [Int32]) {
+        if ids.allSatisfy(selection.contains) {
+            selection.subtract(ids)
+        } else {
+            selection.formUnion(ids)
         }
+    }
+
+    func killSelected() {
+        kill(selected)
     }
 
     func refresh() {
@@ -73,18 +127,18 @@ final class AppState: ObservableObject {
     }
 
     func kill(_ group: ProcGroup) {
-        Scanner.kill(pids: group.pids)
-        groups.removeAll { $0.id == group.id }
-        Task {
-            try? await Task.sleep(for: .seconds(3))
-            self.refresh()
-        }
+        kill([group])
     }
 
     func killAll() {
-        for group in killable { Scanner.kill(pids: group.pids) }
-        let ids = Set(killable.map(\.id))
+        kill(killable)
+    }
+
+    func kill(_ targets: [ProcGroup]) {
+        for group in targets { Scanner.kill(pids: group.pids) }
+        let ids = Set(targets.map(\.id))
         groups.removeAll { ids.contains($0.id) }
+        selection.subtract(ids)
         Task {
             try? await Task.sleep(for: .seconds(3))
             self.refresh()

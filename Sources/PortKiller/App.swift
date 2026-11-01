@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.setActivationPolicy(.regular)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // dev window keeps whatever size you last dragged it to.
         if Demo.isEnabled {
             window.title = "PortKiller"
-            window.setContentSize(NSSize(width: 420, height: 620))
+            window.setContentSize(NSSize(width: 460, height: 620))
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

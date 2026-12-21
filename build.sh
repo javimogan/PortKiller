@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP="dist/PortKiller.app"
-VERSION="${VERSION:-1.2}"
+VERSION="${VERSION:-1.3}"
 
 swift build -c release
 

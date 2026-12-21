@@ -132,7 +132,7 @@ of `MenuView.swift`.
 ```bash
 swift test                          # parsing, classification and grouping against fixed ps/lsof output
 .build/release/PortKiller --list    # prints what the menu would show
-./release.sh 1.2                    # drag-to-Applications DMG in dist/
+./release.sh 1.3                    # drag-to-Applications DMG in dist/
 ```
 
 `release.sh` signs with the **Developer ID Application** certificate, notarises the app,

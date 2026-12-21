@@ -1,6 +1,22 @@
 import SwiftUI
 import ServiceManagement
 
+/// Where the list stands. Without it a failed or unfinished scan looks exactly like an empty
+/// machine, and "Nothing running" is the one thing this app must never say by mistake.
+enum ScanPhase: Equatable {
+    case loading
+    case ready
+    case failed(String)
+}
+
+/// A line in the footer saying how the last kill went.
+struct Notice: Equatable, Identifiable {
+    enum Kind { case success, failure }
+    let id = UUID()
+    let kind: Kind
+    let text: String
+}
+
 @MainActor
 final class AppState: ObservableObject {
     /// Shared so the menu bar popover and the dev window show the same live state.
@@ -8,7 +24,12 @@ final class AppState: ObservableObject {
 
     @Published private(set) var groups: [ProcGroup] = []
     @Published private(set) var system = SystemUsage()
+    @Published private(set) var phase = ScanPhase.loading
     @Published private(set) var isScanning = false
+    /// A refresh the user asked for, as opposed to the silent 3s poll: only this one spins.
+    @Published private(set) var isManualRefresh = false
+    @Published private(set) var notice: Notice?
+
     @Published var showAll = UserDefaults.standard.bool(forKey: "showAll") {
         didSet { UserDefaults.standard.set(showAll, forKey: "showAll") }
     }
@@ -17,17 +38,34 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(tab.rawValue, forKey: "tab") }
     }
     @Published var search = ""
+    @Published var selection: Set<Int32> = []
+
+    /// Roots that were sent a signal and haven't gone yet. They stay listed, marked as stopping,
+    /// until a scan no longer finds them — removing them straight away let a scan that was
+    /// already running put them back, which looked like the kill had failed.
+    @Published private(set) var terminating: Set<Int32> = []
+
+    private struct KillBatch {
+        let id = UUID()
+        let what: String
+        let freedMB: Double
+        var pending: Set<Int32>
+        let deadline: Date
+    }
+    private var batches: [KillBatch] = []
 
     private var timer: Timer?
+    private var refreshQueued = false
+    private var noticeTask: Task<Void, Never>?
 
-    @Published var selection: Set<Int32> = []
+    // MARK: - What's listed
 
     var visible: [ProcGroup] {
         (showAll ? groups : groups.filter { $0.isDev && !$0.isProtected }).filter(matchesSearch)
     }
     var totalCPU: Double { visible.reduce(0) { $0 + $1.cpu } }
     var totalRAM: Double { visible.reduce(0) { $0 + $1.rssMB } }
-    var killable: [ProcGroup] { visible.filter { !$0.isProtected } }
+    var killable: [ProcGroup] { visible.filter { !$0.isProtected && !terminating.contains($0.id) } }
 
     /// Heaviest first, and by memory rather than CPU: CPU moves on every refresh, and rows that
     /// swap places every 3 seconds can't be clicked.
@@ -54,14 +92,27 @@ final class AppState: ObservableObject {
     /// What the current tab has on screen, which is all a selection may act on: nothing gets
     /// killed from behind a search or from a tab you're no longer looking at.
     var listed: [ProcGroup] {
-        guard tab == .ports else { return visible }
-        let ids = Set(portEntries.map(\.group.id))
-        return groups.filter { ids.contains($0.id) }
+        switch tab {
+        case .processes: return visible
+        case .apps: return apps.flatMap(\.instances)
+        case .ports:
+            var seen: Set<Int32> = []
+            return portEntries.map(\.group).filter { seen.insert($0.id).inserted }
+        }
     }
 
-    var selected: [ProcGroup] { listed.filter { selection.contains($0.id) } }
+    var selected: [ProcGroup] {
+        listed.filter { selection.contains($0.id) && !terminating.contains($0.id) }
+    }
     var selectedCPU: Double { selected.reduce(0) { $0 + $1.cpu } }
     var selectedRAM: Double { selected.reduce(0) { $0 + $1.rssMB } }
+
+    /// A search that is nothing but a port number, so the empty state can say the port is free.
+    var searchedPort: Int? {
+        let query = searchQuery.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+        guard let port = Int(query), (1...65_535).contains(port) else { return nil }
+        return port
+    }
 
     private var searchQuery: String {
         search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -75,16 +126,21 @@ final class AppState: ObservableObject {
 
     private func matchesSearch(_ group: ProcGroup) -> Bool {
         let query = searchQuery
+        let port = query.hasPrefix(":") ? String(query.dropFirst()) : query
         return query.isEmpty || groupMatches(group, query)
-            || group.ports.contains { String($0).contains(query) }
+            || group.ports.contains { String($0).contains(port) }
     }
 
+    // MARK: - Selection
+
     func toggleSelection(_ id: Int32) {
+        guard !terminating.contains(id) else { return }
         if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
     }
 
     /// All-or-nothing, for selecting an app with several instances in one click.
     func toggleSelection(_ ids: [Int32]) {
+        let ids = ids.filter { !terminating.contains($0) }
         if ids.allSatisfy(selection.contains) {
             selection.subtract(ids)
         } else {
@@ -92,22 +148,42 @@ final class AppState: ObservableObject {
         }
     }
 
-    func killSelected() {
-        kill(selected)
+    func selectAllListed() {
+        selection = Set(listed.filter { !$0.isProtected && !terminating.contains($0.id) }.map(\.id))
     }
 
-    func refresh() {
-        guard !isScanning else { return }
+    // MARK: - Scanning
+
+    func refresh(manual: Bool = false) {
+        if manual { isManualRefresh = true }
+        // A kill or a click during a scan wants the state after it, not the one being read now.
+        guard !isScanning else { refreshQueued = true; return }
         isScanning = true
         Task {
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                (groups: Scanner.scan(), system: SystemStats.sample())
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { (groups: try Scanner.scan(), system: SystemStats.sample()) }
             }.value
-            self.groups = snapshot.groups
-            self.system = snapshot.system
-            // Drop anything that died or got filtered out, so the selection can't go stale.
-            self.selection.formIntersection(Set(snapshot.groups.map(\.id)))
+            switch result {
+            case .success(let snapshot):
+                self.groups = snapshot.groups
+                self.system = snapshot.system
+                self.phase = .ready
+                self.settleKills(present: Set(snapshot.groups.map(\.id)))
+                // Drop anything that died or got filtered out, so the selection can't go stale.
+                self.selection.formIntersection(Set(snapshot.groups.map(\.id)))
+            case .failure(let error):
+                log.error("scan failed: \(error.localizedDescription, privacy: .public)")
+                // Keep showing the last good list if there is one; a blip shouldn't blank it.
+                if self.groups.isEmpty {
+                    self.phase = .failed(error.localizedDescription)
+                }
+            }
             self.isScanning = false
+            self.isManualRefresh = false
+            if self.refreshQueued {
+                self.refreshQueued = false
+                self.refresh()
+            }
         }
     }
 
@@ -126,23 +202,101 @@ final class AppState: ObservableObject {
         timer = nil
     }
 
-    func kill(_ group: ProcGroup) {
-        kill([group])
+    // MARK: - Killing
+
+    func kill(_ group: ProcGroup, force: Bool = false) {
+        kill([group], force: force)
     }
 
     func killAll() {
         kill(killable)
     }
 
-    func kill(_ targets: [ProcGroup]) {
-        for group in targets { Scanner.kill(pids: group.pids) }
-        let ids = Set(targets.map(\.id))
-        groups.removeAll { ids.contains($0.id) }
-        selection.subtract(ids)
-        Task {
-            try? await Task.sleep(for: .seconds(3))
-            self.refresh()
+    func killSelected() {
+        kill(selected)
+    }
+
+    func kill(_ targets: [ProcGroup], force: Bool = false) {
+        let targets = targets.filter { !terminating.contains($0.id) }
+        guard !targets.isEmpty else { return }
+
+        var refused: [ProcGroup] = []
+        var sent: [ProcGroup] = []
+        for group in targets {
+            if Scanner.kill(pids: group.pids, force: force) == .notPermitted {
+                refused.append(group)
+            } else {
+                sent.append(group)
+            }
         }
+        selection.subtract(targets.map(\.id))
+
+        if !refused.isEmpty {
+            show(.failure, "Couldn't stop \(describe(refused)): not permitted")
+        }
+        guard !sent.isEmpty else { return }
+
+        if Demo.isEnabled {
+            // Nothing really dies in demo mode, so report what a real kill would have said.
+            show(.success, "Stopped \(describe(sent)) · freed \(memorySize(sent.reduce(0) { $0 + $1.rssMB }))")
+            return
+        }
+
+        let ids = Set(sent.map(\.id))
+        terminating.formUnion(ids)
+        // SIGKILL follows at 2.5s; a process still there well after that isn't going to leave.
+        let deadline = Date().addingTimeInterval(7)
+        batches.append(KillBatch(what: describe(sent),
+                                 freedMB: sent.reduce(0) { $0 + $1.rssMB },
+                                 pending: ids,
+                                 deadline: deadline))
+        // Check back even if the panel is closed by then, so the outcome isn't lost.
+        for delay in [0.6, 3.0, 7.5] {
+            Task {
+                try? await Task.sleep(for: .seconds(delay))
+                self.refresh()
+            }
+        }
+    }
+
+    private func settleKills(present: Set<Int32>) {
+        let now = Date()
+        var remaining: [KillBatch] = []
+        for var batch in batches {
+            batch.pending.formIntersection(present)
+            if batch.pending.isEmpty {
+                show(.success, "Stopped \(batch.what) · freed \(memorySize(batch.freedMB))")
+            } else if now >= batch.deadline {
+                let names = groups.filter { batch.pending.contains($0.id) }
+                show(.failure, "\(names.isEmpty ? batch.what : describe(names)) is still running")
+            } else {
+                remaining.append(batch)
+                continue
+            }
+        }
+        batches = remaining
+        terminating = remaining.reduce(into: Set<Int32>()) { $0.formUnion($1.pending) }
+    }
+
+    private func describe(_ groups: [ProcGroup]) -> String {
+        if groups.count == 1 { return groups[0].label }
+        let labels = Set(groups.map(\.label))
+        return labels.count == 1 ? "\(groups.count) \(groups[0].label) instances" : "\(groups.count) processes"
+    }
+
+    private func show(_ kind: Notice.Kind, _ text: String) {
+        notice = Notice(kind: kind, text: text)
+        noticeTask?.cancel()
+        noticeTask = Task {
+            try? await Task.sleep(for: .seconds(kind == .failure ? 8 : 5))
+            guard !Task.isCancelled else { return }
+            self.notice = nil
+        }
+    }
+
+    func dismissNotice() {
+        noticeTask?.cancel()
+        notice = nil
     }
 
     // MARK: - First run
@@ -225,7 +379,7 @@ final class AppState: ObservableObject {
                 if newValue { try SMAppService.mainApp.register() }
                 else { try SMAppService.mainApp.unregister() }
             } catch {
-                NSLog("PortKiller: login item toggle failed: \(error)")
+                log.error("login item toggle failed: \(error.localizedDescription, privacy: .public)")
             }
             objectWillChange.send()
         }

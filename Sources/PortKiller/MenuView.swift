@@ -3,7 +3,12 @@ import SwiftUI
 struct MenuView: View {
     @EnvironmentObject var state: AppState
     @State private var confirmKillAll = false
+    @State private var confirmReset: Task<Void, Never>?
     @State private var listHeight: CGFloat = 240
+    /// The row the arrow keys are on. Separate from the selection, as in Finder: moving through
+    /// the list shouldn't change what the kill button is about to act on.
+    @State private var cursor: String?
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -14,18 +19,31 @@ struct MenuView: View {
             Divider()
             footer
         }
-        .frame(width: 460)
+        .frame(width: 480)
+        .background { shortcuts }
         .animation(.easeOut(duration: 0.15), value: state.selection)
+        .animation(.easeOut(duration: 0.2), value: state.notice)
         // Opening the panel hands keyboard focus to the first focusable control, which then wears
-        // the accent-coloured focus ring as if it were selected. Nobody tabs through a menu bar
-        // popover, so drop the ring rather than let it sit on the refresh button.
+        // the accent-coloured focus ring as if it were selected. Focus goes to the search field on
+        // purpose instead (type a port, see who holds it), and its ring is the only one wanted.
         .focusEffectDisabled()
-        .onAppear { state.startPolling() }
+        .onAppear {
+            state.startPolling()
+            // The popover's window becomes key a moment after the view appears.
+            DispatchQueue.main.async { searchFocused = true }
+        }
         .onDisappear {
             state.stopPolling()
             // A search left behind would make the list look short the next time it's opened.
             state.search = ""
+            cursor = nil
+            cancelKillAll()
         }
+        // "Sure?" must mean the list you're looking at, not the one from before a search.
+        .onChange(of: state.tab) { cursor = nil; cancelKillAll() }
+        .onChange(of: state.search) { cursor = nil; cancelKillAll() }
+        .onChange(of: state.killable.map(\.id)) { cancelKillAll() }
+        .onChange(of: rowKeys) { if let cursor, !rowKeys.contains(cursor) { self.cursor = nil } }
     }
 
     // MARK: - Header
@@ -33,7 +51,7 @@ struct MenuView: View {
     private var header: some View {
         HStack(spacing: 8) {
             Text("PortKiller")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
             Spacer()
             // The whole machine, not just the rows below: that is what drains the battery.
             Chip(text: String(format: "%.0f%% CPU", state.system.cpuPercent),
@@ -42,18 +60,28 @@ struct MenuView: View {
             Chip(text: memoryText(state.system.ramUsedMB), tint: .secondary)
                 .help(String(format: "Memory in use system-wide. Listed here: %@",
                              memoryText(state.totalRAM)))
-            Button(action: state.refresh) {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .semibold))
+            Group {
+                if state.isManualRefresh || state.phase == .loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.65)
+                } else {
+                    Button { state.refresh(manual: true) } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .pointerCursor()
+                    .help("Refresh (⌘R)")
+                    .accessibilityLabel("Refresh")
+                }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .pointerCursor()
-            .help("Refresh")
+            .frame(width: 18, height: 18)
         }
         .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
+        .padding(.top, 11)
+        .padding(.bottom, 7)
     }
 
     // MARK: - Tabs and search
@@ -76,56 +104,75 @@ struct MenuView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+            .help("⌘1 Processes · ⌘2 Apps · ⌘3 Ports")
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 TextField("Name, project, port…", text: $state.search)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 11))
+                    .font(.system(size: 12))
+                    .focused($searchFocused)
+                    .onKeyPress(.downArrow) { moveCursor(by: 1) }
+                    .onKeyPress(.upArrow) { moveCursor(by: -1) }
+                    .onKeyPress(.return) { toggleCursorRow() }
+                    .onKeyPress(.escape) { escape() }
+                    .accessibilityLabel("Search")
                 if !state.search.isEmpty {
                     Button {
                         state.search = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
                     .pointerCursor()
-                    .help("Clear search")
+                    .help("Clear search (Esc)")
+                    .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(searchFocused ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1)
+            )
         }
         .padding(.horizontal, 14)
-        .padding(.bottom, 9)
+        .padding(.bottom, 10)
     }
 
     // MARK: - List
 
     @ViewBuilder
     private var content: some View {
-        switch state.tab {
-        case .processes:
-            list(isEmpty: state.visible.isEmpty) {
-                ForEach(state.visible) { group in
-                    ProcessRow(group: group)
+        switch state.phase {
+        case .loading where state.groups.isEmpty:
+            loadingState
+        case .failed(let message):
+            failedState(message)
+        default:
+            switch state.tab {
+            case .processes:
+                list(isEmpty: state.visible.isEmpty) {
+                    ForEach(state.visible) { group in
+                        ProcessRow(group: group)
+                    }
                 }
-            }
-        case .apps:
-            list(isEmpty: state.apps.isEmpty) {
-                ForEach(state.apps) { app in
-                    AppRow(app: app)
+            case .apps:
+                list(isEmpty: state.apps.isEmpty) {
+                    ForEach(state.apps) { app in
+                        AppRow(app: app)
+                    }
                 }
-            }
-        case .ports:
-            list(isEmpty: state.portEntries.isEmpty) {
-                ForEach(state.portEntries) { entry in
-                    PortRow(entry: entry)
+            case .ports:
+                list(isEmpty: state.portEntries.isEmpty) {
+                    ForEach(state.portEntries) { entry in
+                        PortRow(entry: entry)
+                    }
                 }
             }
         }
@@ -136,33 +183,130 @@ struct MenuView: View {
         if isEmpty {
             emptyState
         } else {
+            let rows = rows()
             // A ScrollView asks for almost no height of its own, so left alone the panel shrinks to
             // about three rows. Measuring the rows lets it grow with them, up to the cap.
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    rows()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        rows
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 6)
-                .onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
+                .frame(height: min(listHeight, 500))
+                .environment(\.keyboardCursor, cursor)
+                .onChange(of: cursor) {
+                    guard let cursor else { return }
+                    withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(cursor) }
+                }
             }
-            .frame(height: min(listHeight, 480))
         }
     }
 
-    private var emptyState: some View {
-        let searching = !state.search.isEmpty
-        return VStack(spacing: 6) {
-            Image(systemName: searching ? "magnifyingglass" : "moon.zzz.fill")
+    private var loadingState: some View {
+        placeholder {
+            ProgressView().controlSize(.small)
+        } title: {
+            "Looking for running servers…"
+        } detail: {
+            nil
+        }
+    }
+
+    private func failedState(_ message: String) -> some View {
+        placeholder {
+            Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 22))
-                .foregroundStyle(.tertiary)
-            Text(searching ? "No matches" : state.tab == .ports ? "No open ports" : "Nothing running")
-                .font(.system(size: 12, weight: .medium))
-            Text(searching ? "Nothing here matches “\(state.search)”" : "Your battery thanks you")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.orange)
+        } title: {
+            "Couldn't read running processes"
+        } detail: {
+            "\(message). Try again in a moment."
+        } action: {
+            Button("Try Again") { state.refresh(manual: true) }
+                .controlSize(.small)
+        }
+    }
+
+    /// A port that's taken but not listed here, so "no matches" doesn't read as "it's free".
+    private func holder(of port: Int) -> ProcGroup? {
+        state.groups.first { $0.ports.contains(port) }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if let port = state.searchedPort {
+            if let holder = holder(of: port) {
+                placeholder {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.tertiary)
+                } title: {
+                    ":\(String(port)) is taken by \(holder.label)"
+                } detail: {
+                    "It isn't a dev tool, so this tab hides it."
+                } action: {
+                    Button("Show in Ports") { state.tab = .ports }
+                        .controlSize(.small)
+                }
+            } else {
+                placeholder {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.green)
+                } title: {
+                    "Port \(String(port)) is free"
+                } detail: {
+                    "Nothing on this Mac is listening on :\(String(port))"
+                }
+            }
+        } else if !state.search.isEmpty {
+            placeholder {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.tertiary)
+            } title: {
+                "No matches"
+            } detail: {
+                "Nothing here matches “\(state.search)”"
+            }
+        } else {
+            placeholder {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.tertiary)
+            } title: {
+                state.tab == .ports ? "No open ports" : "Nothing running"
+            } detail: {
+                "Your battery thanks you"
+            }
+        }
+    }
+
+    private func placeholder<Icon: View>(
+        @ViewBuilder icon: () -> Icon,
+        title: () -> String,
+        detail: () -> String?,
+        @ViewBuilder action: () -> some View = { EmptyView() }
+    ) -> some View {
+        VStack(spacing: 7) {
+            icon()
+                .frame(height: 26)
+            Text(title())
+                .font(.system(size: 13, weight: .medium))
+            if let detail = detail() {
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            action()
+                .padding(.top, 3)
         }
         .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
         .padding(.vertical, 34)
     }
 
@@ -171,16 +315,23 @@ struct MenuView: View {
     /// The same button either way — only the wording changes with the selection.
     private var killTitle: String {
         let selected = state.selected
-        guard !selected.isEmpty else { return confirmKillAll ? "Sure?" : "Kill all" }
-        let what = selected.count == 1 ? (selected[0].label) : "\(selected.count) processes"
+        guard !selected.isEmpty else {
+            let count = state.killable.count
+            return confirmKillAll ? "Kill \(count) \(count == 1 ? "Process" : "Processes")?" : "Kill All"
+        }
+        let what = selected.count == 1 ? selected[0].label : "\(selected.count) Processes"
         return "Kill \(what) · \(memorySize(state.selectedRAM))"
     }
 
     private var killHelp: String {
-        guard !state.selected.isEmpty else { return "Kill everything listed, except protected entries" }
+        guard !state.selected.isEmpty else {
+            return confirmKillAll
+                ? "Click again to kill everything listed"
+                : "Kill everything listed, except protected entries"
+        }
         let cpu = state.selectedCPU
         let cpuPart = cpu >= 0.5 ? String(format: ", %.0f%% CPU", cpu) : ""
-        return "Frees \(memoryText(state.selectedRAM))\(cpuPart)"
+        return "Frees \(memoryText(state.selectedRAM))\(cpuPart) (⌘⌫)"
     }
 
     /// The Ports tab lists system processes whatever "Show all" says, so "Kill all" stays out of
@@ -191,7 +342,10 @@ struct MenuView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            if state.tab == .ports {
+            if let notice = state.notice {
+                NoticeView(notice: notice) { state.dismissNotice() }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if state.tab == .ports {
                 Text("Every port your user holds")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -203,513 +357,186 @@ struct MenuView: View {
                     .help("Includes system and editor processes that merely hold a port")
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if offersKillAll || !state.selected.isEmpty {
-                Button(killTitle) {
-                    // An explicit selection needs no confirmation; wiping the whole list does.
-                    if !state.selected.isEmpty {
-                        state.killSelected()
-                    } else if confirmKillAll {
-                        state.killAll()
-                        confirmKillAll = false
-                    } else {
-                        confirmKillAll = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(3))
-                            confirmKillAll = false
-                        }
-                    }
-                }
-                .controlSize(.small)
-                .tint(.red)
-                .buttonStyle(.borderedProminent)
-                .pointerCursor()
-                .help(killHelp)
+                Button(killTitle, action: killButtonPressed)
+                    .controlSize(.small)
+                    .tint(.red)
+                    .buttonStyle(.borderedProminent)
+                    .pointerCursor()
+                    .help(killHelp)
             }
 
-            Menu {
-                Toggle("Launch at login", isOn: Binding(
-                    get: { state.launchAtLogin },
-                    set: { state.launchAtLogin = $0 }
-                ))
-                Divider()
-                Button("Quit PortKiller") { NSApplication.shared.terminate(nil) }
-                Divider()
-                Button("Uninstall PortKiller…") { state.uninstall() }
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .pointerCursor()
+            settingsMenu
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
+        .frame(minHeight: 40)
     }
-}
 
-// MARK: - Row
-
-struct ProcessRow: View {
-    let group: ProcGroup
-    /// Inside an Apps row, where the name and icon are already on the line above.
-    var nested = false
-    @EnvironmentObject var state: AppState
-    @State private var hovering = false
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                DisclosureChevron(expanded: $expanded, what: "details")
-
-                if !nested { GroupIcon(group: group) }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    if nested {
-                        RowTitle(title: group.project ?? "PID \(group.id)", subtitle: nil,
-                                 isProtected: group.isProtected)
-                    } else {
-                        RowTitle(title: group.label, subtitle: group.project,
-                                 isProtected: group.isProtected)
-                    }
-                    PortList(ports: group.ports, exposed: group.exposedPorts)
-                }
-                .layoutPriority(1)
-
-                Spacer(minLength: 4)
-                GroupStats(cpu: group.cpu, rssMB: group.rssMB)
-
-                KillButton(help: "Kill \(group.label) (PID \(group.id))", hovering: hovering) {
-                    state.kill(group)
-                }
+    private var settingsMenu: some View {
+        Menu {
+            Button("About PortKiller") {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.orderFrontStandardAboutPanel(nil)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-
-            if expanded {
-                GroupDetails(group: group)
-                    .padding(.leading, nested ? 28 : 50)
-                    .padding(.trailing, 10)
-                    .padding(.bottom, 7)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .modifier(RowChrome(isSelected: state.selection.contains(group.id), hovering: $hovering) {
-            state.toggleSelection(group.id)
-        })
-    }
-}
-
-/// Everything a row knows but has no room to show.
-struct GroupDetails: View {
-    let group: ProcGroup
-
-    private var processText: String {
-        switch group.childCount {
-        case 0: "PID \(group.id)"
-        case 1: "PID \(group.id), 1 child process killed along with it"
-        default: "PID \(group.id), \(group.childCount) child processes killed along with it"
-        }
-    }
-
-    var body: some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 4) {
-            GridRow {
-                caption("Process")
-                Text(processText)
-            }
-            if let cwd = group.cwd {
-                GridRow {
-                    caption("Folder")
-                    Button {
-                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: cwd)
-                    } label: {
-                        Text(cwd).lineLimit(2).multilineTextAlignment(.leading)
-                    }
-                    .buttonStyle(.plain)
-                    .pointerCursor()
-                    .help("Show in Finder")
-                }
-            }
-            GridRow {
-                caption("Command")
-                HStack(alignment: .top, spacing: 6) {
-                    Text(group.command)
-                        .textSelection(.enabled)
-                        .lineLimit(4)
-                    Spacer(minLength: 0)
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(group.command, forType: .string)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .buttonStyle(.plain)
-                    .pointerCursor()
-                    .help("Copy command")
-                }
-            }
-        }
-        .font(.system(size: 10, design: .monospaced))
-        .foregroundStyle(.secondary)
-    }
-
-    private func caption(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.tertiary)
-            .gridColumnAlignment(.trailing)
-    }
-}
-
-// MARK: - Row parts
-
-/// Hover and selection highlight, shared by the rows of every tab.
-struct RowChrome: ViewModifier {
-    let isSelected: Bool
-    @Binding var hovering: Bool
-    let action: () -> Void
-
-    private var background: Color {
-        if isSelected { return Color.accentColor.opacity(0.16) }
-        return hovering ? Color.primary.opacity(0.06) : .clear
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .background(background, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : .clear, lineWidth: 1)
-            )
-            // Without an explicit shape the empty space and the Spacer aren't hit-tested, so hover
-            // only fires over the text itself.
-            .contentShape(RoundedRectangle(cornerRadius: 7))
-            .onHover { hovering = $0 }
-            .pointerCursor()
-            .onTapGesture(perform: action)
-    }
-}
-
-/// On the left, where macOS puts it, so it reads as "expand" and not as an action competing with
-/// the kill button on the right.
-struct DisclosureChevron: View {
-    @Binding var expanded: Bool
-    let what: String
-
-    var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            Divider()
+            Toggle("Launch at Login", isOn: Binding(
+                get: { state.launchAtLogin },
+                set: { state.launchAtLogin = $0 }
+            ))
+            Divider()
+            Button("Uninstall PortKiller…") { state.uninstall() }
+            Divider()
+            Button("Quit PortKiller") { NSApplication.shared.terminate(nil) }
+                .keyboardShortcut("q")
         } label: {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(expanded ? 90 : 0))
-                .frame(width: 12, height: 12)
+            Image(systemName: "gearshape")
         }
-        .buttonStyle(.plain)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
         .pointerCursor()
-        .help(expanded ? "Hide \(what)" : "Show \(what)")
+        .help("Settings")
+        .accessibilityLabel("Settings")
+    }
+
+    private func killButtonPressed() {
+        // An explicit selection needs no confirmation; wiping the whole list does.
+        if !state.selected.isEmpty {
+            state.killSelected()
+        } else if confirmKillAll {
+            cancelKillAll()
+            state.killAll()
+        } else {
+            confirmKillAll = true
+            confirmReset?.cancel()
+            confirmReset = Task {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                confirmKillAll = false
+            }
+        }
+    }
+
+    private func cancelKillAll() {
+        confirmReset?.cancel()
+        confirmReset = nil
+        confirmKillAll = false
+    }
+
+    // MARK: - Keyboard
+
+    /// The rows of the current tab, top to bottom, as the cursor walks them.
+    private var rowKeys: [String] {
+        switch state.tab {
+        case .processes: state.visible.map(RowKey.process)
+        case .apps: state.apps.map(RowKey.app)
+        case .ports: state.portEntries.map(RowKey.port)
+        }
+    }
+
+    /// What the cursor row would kill: one process, or every killable copy of an app.
+    private var cursorTargets: [ProcGroup] {
+        guard let cursor else { return [] }
+        switch state.tab {
+        case .processes:
+            return state.visible.filter { RowKey.process($0) == cursor && !$0.isProtected }
+        case .apps:
+            return state.apps.first { RowKey.app($0) == cursor }?.killable ?? []
+        case .ports:
+            return state.portEntries.filter { RowKey.port($0) == cursor && !$0.group.isProtected }
+                .map(\.group)
+        }
+    }
+
+    private func moveCursor(by step: Int) -> KeyPress.Result {
+        let keys = rowKeys
+        guard !keys.isEmpty else { return .ignored }
+        let index = cursor.flatMap(keys.firstIndex(of:)) ?? (step > 0 ? -1 : keys.count)
+        cursor = keys[min(max(index + step, 0), keys.count - 1)]
+        return .handled
+    }
+
+    private func toggleCursorRow() -> KeyPress.Result {
+        let targets = cursorTargets
+        guard !targets.isEmpty else { return .ignored }
+        state.toggleSelection(targets.map(\.id))
+        return .handled
+    }
+
+    /// Peels back one layer at a time: the search, then the selection, then closes the panel.
+    private func escape() -> KeyPress.Result {
+        if !state.search.isEmpty {
+            state.search = ""
+            return .handled
+        }
+        if !state.selection.isEmpty || cursor != nil {
+            state.selection = []
+            cursor = nil
+            return .handled
+        }
+        return .ignored
+    }
+
+    private func killFromKeyboard() {
+        if !state.selected.isEmpty {
+            state.killSelected()
+        } else {
+            state.kill(cursorTargets)
+        }
+    }
+
+    /// Invisible buttons that exist for their shortcuts. A button keeps working while the search
+    /// field has focus, which a key handler on the list would not.
+    private var shortcuts: some View {
+        Group {
+            Button("Refresh") { state.refresh(manual: true) }
+                .keyboardShortcut("r")
+            Button("Search") { searchFocused = true }
+                .keyboardShortcut("f")
+            Button("Processes") { state.tab = .processes }
+                .keyboardShortcut("1")
+            Button("Apps") { state.tab = .apps }
+                .keyboardShortcut("2")
+            Button("Ports") { state.tab = .ports }
+                .keyboardShortcut("3")
+            // With text in the field, ⌘A and ⌘⌫ keep their text-editing meaning.
+            Button("Select All") { state.selectAllListed() }
+                .keyboardShortcut("a")
+                .disabled(!state.search.isEmpty)
+            Button("Kill Selected") { killFromKeyboard() }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(state.selected.isEmpty && cursorTargets.isEmpty)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
-struct RowTitle: View {
-    let title: String
-    let subtitle: String?
-    let isProtected: Bool
+/// How the last kill went, in the footer's left slot until it times out or is dismissed.
+struct NoticeView: View {
+    let notice: Notice
+    let dismiss: () -> Void
 
     var body: some View {
         HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
+            Image(systemName: notice.kind == .success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(notice.kind == .success ? Color.green : Color.orange)
+            Text(notice.text)
                 .lineLimit(1)
-            if let subtitle {
-                Text(subtitle)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if isProtected {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 8))
-                    .foregroundStyle(.tertiary)
-                    .help("Protected: your editor, Claude, or PortKiller itself")
-            }
+                .truncationMode(.middle)
         }
+        .font(.system(size: 11, weight: .medium))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: dismiss)
+        .help(notice.text)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
-}
-
-struct PortList: View {
-    let ports: [Int]
-    let exposed: Set<Int>
-
-    var body: some View {
-        if ports.isEmpty {
-            Text("No open ports")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-        } else {
-            FlowLayout(spacing: 4) {
-                ForEach(ports, id: \.self) { port in
-                    PortBadge(port: port, exposed: exposed.contains(port))
-                }
-            }
-        }
-    }
-}
-
-/// Stacked and right-aligned, so the numbers line up down the list and can be compared at a glance.
-struct GroupStats: View {
-    let cpu: Double
-    let rssMB: Double
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(String(format: "%.0f%%", cpu))
-                .foregroundStyle(cpuTint(cpu))
-            Text(memorySize(rssMB))
-                .foregroundStyle(.secondary)
-        }
-        .font(.system(size: 10, design: .rounded))
-        .monospacedDigit()
-        .frame(minWidth: 46, alignment: .trailing)
-        .help("\(String(format: "%.0f%%", cpu)) CPU, \(memoryText(rssMB)) of memory")
-    }
-}
-
-struct KillButton: View {
-    let help: String
-    let hovering: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(hovering ? Color.red : Color.secondary.opacity(0.5))
-        }
-        .buttonStyle(.plain)
-        .pointerCursor()
-        .help(help)
-    }
-}
-
-/// Wraps onto new lines instead of squeezing: a process can hold more ports than a row has room for.
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 4
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(subviews, width: proposal.width ?? .infinity).size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let origins = arrange(subviews, width: bounds.width).origins
-        for (subview, origin) in zip(subviews, origins) {
-            subview.place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
-                          proposal: .unspecified)
-        }
-    }
-
-    private func arrange(_ subviews: Subviews, width: CGFloat) -> (origins: [CGPoint], size: CGSize) {
-        var origins: [CGPoint] = []
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var widest: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += lineHeight + spacing
-                lineHeight = 0
-            }
-            origins.append(CGPoint(x: x, y: y))
-            widest = max(widest, x + size.width)
-            lineHeight = max(lineHeight, size.height)
-            x += size.width + spacing
-        }
-        return (origins, CGSize(width: widest, height: y + lineHeight))
-    }
-}
-
-func openPort(_ port: Int) {
-    if let url = URL(string: "http://localhost:\(port)") { NSWorkspace.shared.open(url) }
-}
-
-struct PortBadge: View {
-    let port: Int
-    let exposed: Bool
-    var large = false
-
-    private var tint: Color { exposed ? .orange : .accentColor }
-
-    var body: some View {
-        Button {
-            openPort(port)
-        } label: {
-            HStack(spacing: 3) {
-                if exposed {
-                    Image(systemName: "network")
-                        .font(.system(size: 8, weight: .semibold))
-                }
-                Text(":\(String(port))")
-                    .font(.system(size: large ? 13 : 11, weight: .semibold, design: .monospaced))
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, large ? 2 : 1)
-            .background(tint.opacity(0.15), in: Capsule())
-            .foregroundStyle(tint)
-        }
-        .buttonStyle(.plain)
-        .pointerCursor()
-        .help(exposed
-              ? "Open http://localhost:\(port). Other devices on your network can reach this port too"
-              : "Open http://localhost:\(port)")
-    }
-}
-
-/// Pointing-hand cursor over anything clickable.
-///
-/// An `onHover` that pushes and pops `NSCursor` loses track whenever the view is rebuilt — and
-/// this list rebuilds every 3 seconds, so the cursor kept snapping back to an arrow mid-hover.
-/// A cursor rect is owned by AppKit instead: it survives redraws and needs no push/pop balance.
-private struct PointerCursorOverlay: NSViewRepresentable {
-    final class CursorView: NSView {
-        override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-        // Invisible to clicks, so the SwiftUI view underneath still receives them.
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    func makeNSView(context: Context) -> NSView { CursorView() }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        view.window?.invalidateCursorRects(for: view)
-    }
-}
-
-extension View {
-    func pointerCursor() -> some View { overlay(PointerCursorOverlay()) }
-}
-
-/// Real macOS icon for anything that lives in a .app; a brand-tinted symbol for dev tools,
-/// which have no icon the system knows about.
-struct GroupIcon: View {
-    let group: ProcGroup
-
-    var body: some View {
-        if let bundle = group.appBundle {
-            Image(nsImage: IconCache.icon(for: bundle))
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 18, height: 18)
-                .frame(width: 22, height: 22)
-        } else {
-            let tint = brandTint(group.label)
-            Image(systemName: group.icon)
-                .font(.system(size: 12))
-                .frame(width: 22, height: 22)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                .foregroundStyle(tint)
-        }
-    }
-}
-
-/// `NSWorkspace.icon(forFile:)` hits the disk, and the list redraws every 3 seconds.
-@MainActor
-enum IconCache {
-    private static var cache: [String: NSImage] = [:]
-
-    static func icon(for path: String) -> NSImage {
-        if let cached = cache[path] { return cached }
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        cache[path] = icon
-        return icon
-    }
-}
-
-private extension Color {
-    init(hex: UInt32) {
-        self.init(.sRGB,
-                  red: Double((hex >> 16) & 0xFF) / 255,
-                  green: Double((hex >> 8) & 0xFF) / 255,
-                  blue: Double(hex & 0xFF) / 255)
-    }
-}
-
-/// Brand colours, adjusted where the real one would vanish against one of the two themes.
-private let brandTints: [String: Color] = [
-    "Next.js": .primary, "Deno": .primary, "Ollama": .primary,
-    "Vite": Color(hex: 0x646CFF), "Turbopack": Color(hex: 0x646CFF),
-    "Nuxt": Color(hex: 0x00DC82), "Astro": Color(hex: 0xFF5D01),
-    "Remix": Color(hex: 0x3992FF), "React Router": Color(hex: 0x3992FF),
-    "Gatsby": Color(hex: 0x9D7CBF), "Storybook": Color(hex: 0xFF4785),
-    "Vitest": Color(hex: 0xFCC72B), "Jest": Color(hex: 0xC63D14),
-    "Playwright": Color(hex: 0x2EAD33), "Cypress": Color(hex: 0x00C689),
-    "Webpack": Color(hex: 0x4A90D9), "Rollup": Color(hex: 0xEC4A3F),
-    "esbuild": Color(hex: 0xFFCF00), "Turborepo": Color(hex: 0xEF4444),
-    "Tailwind": Color(hex: 0x38BDF8), "nodemon": Color(hex: 0x76D04B),
-    "tsc --watch": Color(hex: 0x3178C6), "ts-node": Color(hex: 0x3178C6),
-    "tsx": Color(hex: 0x3178C6), "Expo": Color(hex: 0x4630EB),
-    "React Native": Color(hex: 0x61DAFB), "Metro": Color(hex: 0x61DAFB),
-    "Wrangler": Color(hex: 0xF38020), "Cloudflare": Color(hex: 0xF38020),
-    "Serverless": Color(hex: 0xFD5750),
-    "ngrok": Color(hex: 0x5C6AC4), "Firebase": Color(hex: 0xFFA000),
-    "Supabase": Color(hex: 0x3ECF8E), "Sanity": Color(hex: 0xF03E2F),
-    "Prisma": Color(hex: 0x5A67D8), "Drizzle": Color(hex: 0xC5F74F),
-    "Postgres": Color(hex: 0x4A87BE), "MySQL": Color(hex: 0xE48E00),
-    "MongoDB": Color(hex: 0x47A248), "Redis": Color(hex: 0xDC382D),
-    "Docker": Color(hex: 0x2496ED), "Colima": Color(hex: 0x2496ED),
-    "Django": Color(hex: 0x0C9D58), "Flask": Color(hex: 0x30A3A3),
-    "FastAPI": Color(hex: 0x05998B), "Uvicorn": Color(hex: 0x05998B),
-    "Gunicorn": Color(hex: 0x298F44), "Python http": Color(hex: 0x4B8BBE),
-    "Rails": Color(hex: 0xCC0000), "Puma": Color(hex: 0xCC0000),
-    "Jekyll": Color(hex: 0xCC0000), "Laravel": Color(hex: 0xFF2D20),
-    "PHP server": Color(hex: 0x7A86B8), "Gradle": Color(hex: 0x02303A),
-    "npm": Color(hex: 0xCB3837), "pnpm": Color(hex: 0xF9AD00),
-    "yarn": Color(hex: 0x2C8EBB), "Bun": Color(hex: 0xF472B6),
-    "air (Go)": Color(hex: 0x00ADD8), "cargo watch": Color(hex: 0xDEA584),
-]
-
-func brandTint(_ label: String) -> Color { brandTints[label] ?? .accentColor }
-
-
-struct Chip: View {
-    let text: String
-    let tint: Color
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium, design: .rounded))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.12), in: Capsule())
-            .foregroundStyle(tint)
-    }
-}
-
-func cpuTint(_ cpu: Double) -> Color {
-    switch cpu {
-    case ..<15: return .secondary
-    case ..<60: return .orange
-    default: return .red
-    }
-}
-
-/// Total physical RAM, so memory can be shown as a share of the machine and not just a number.
-let physicalMemoryMB = Double(ProcessInfo.processInfo.physicalMemory) / 1024 / 1024
-
-func memorySize(_ mb: Double) -> String {
-    mb >= 1024 ? String(format: "%.1f GB", mb / 1024) : String(format: "%.0f MB", mb)
-}
-
-func memoryText(_ mb: Double) -> String {
-    let size = memorySize(mb)
-    let share = mb / physicalMemoryMB * 100
-    let percent = share < 1 ? String(format: "%.1f%%", share) : String(format: "%.0f%%", share)
-    return "\(size) · \(percent)"
 }
 
 // Xcode canvas: open Package.swift in Xcode for instant visual iteration on the layout.

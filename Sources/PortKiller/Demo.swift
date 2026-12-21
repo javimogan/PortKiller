@@ -20,7 +20,7 @@ enum Demo {
               command: "node /Users/you/Code/acme-admin/node_modules/.bin/vite --port 5174"),
         group(pid: 90_003, label: "Storybook", icon: "book.fill", project: "acme-design-system",
               ports: [6006], cpu: 4.1, ram: 402, children: 1,
-              command: "node /Users/you/Code/acme-design-system/node_modules/.bin/storybook dev -p 6006"),
+              command: "node /Users/you/Code/acme-design-system/node_modules/.bin/storybook dev -p 6006", hours: 52),
         group(pid: 90_004, label: "Supabase", icon: "bolt.horizontal.fill", project: "acme-storefront",
               ports: [54321, 54322], cpu: 2.3, ram: 286, children: 3,
               command: "supabase start --workdir /Users/you/Code/acme-storefront"),
@@ -29,7 +29,7 @@ enum Demo {
               command: "node /Users/you/Code/acme-storefront/node_modules/.bin/tsc --watch --noEmit"),
         group(pid: 90_006, label: "Postgres", icon: "cylinder.fill", project: nil,
               ports: [5432], cpu: 0.8, ram: 190, children: 0,
-              command: "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16"),
+              command: "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16", hours: 140),
         // Not a dev tool: only the Ports tab and "Show all" list it.
         group(pid: 90_008, label: "ControlCenter", icon: "app.dashed", project: nil,
               ports: [5000, 7000], exposed: [5000, 7000], cpu: 0.1, ram: 41, children: 0,
@@ -40,7 +40,7 @@ enum Demo {
     private static func group(pid: Int32, label: String, icon: String, project: String?,
                               ports: [Int], exposed: Set<Int> = [], cpu: Double, ram: Double,
                               children: Int, command: String, appBundle: String? = nil,
-                              isDev: Bool = true) -> ProcGroup {
+                              isDev: Bool = true, hours: Double = 2) -> ProcGroup {
         ProcGroup(
             id: pid,
             label: label,
@@ -54,7 +54,8 @@ enum Demo {
             rssMB: ram,
             pids: Array(pid...(pid + Int32(children))),
             isProtected: false,
-            isDev: isDev
+            isDev: isDev,
+            startedAt: Date().addingTimeInterval(-hours * 3600)
         )
     }
 }

@@ -1,11 +1,13 @@
 import Foundation
 
 /// One row of `ps` output.
-struct RawProc {
+struct RawProc: Equatable {
     let pid: Int32
     let ppid: Int32
     let cpu: Double
     let rssKB: Double
+    /// Seconds since the process started, from `ps -o etime`.
+    let elapsed: TimeInterval
     let command: String
 }
 
@@ -24,12 +26,22 @@ struct ProcGroup: Identifiable, Equatable {
     var pids: [Int32]      // root first, then descendants
     var isProtected: Bool  // VS Code / Claude / this app: never in "kill all"
     var isDev: Bool        // matched a dev-tool pattern (vs. just holding a port)
+    var startedAt: Date? = nil  // when the root process started
 
     var project: String? {
         guard let cwd, cwd != NSHomeDirectory(), cwd != "/" else { return nil }
         return (cwd as NSString).lastPathComponent
     }
     var childCount: Int { max(0, pids.count - 1) }
+
+    /// Databases and caches speak their own protocol: opening them in a browser is an error page.
+    var speaksHTTP: Bool { !ProcGroup.nonHTTPLabels.contains(label) }
+    static let nonHTTPLabels: Set<String> = ["Postgres", "MySQL", "MongoDB", "Redis"]
+
+    var uptime: TimeInterval? { startedAt.map { Date().timeIntervalSince($0) } }
+
+    /// Running for more than a day: the kind of thing this app exists to find.
+    var isStale: Bool { (uptime ?? 0) >= 24 * 3600 }
 }
 
 /// The ways of looking at the same scan. Raw values are what gets stored in preferences.
@@ -67,4 +79,17 @@ struct PortEntry: Identifiable {
 
     var id: String { "\(port)-\(group.id)" }
     var isExposed: Bool { group.exposedPorts.contains(port) }
+}
+
+/// How a kill request ended, so the menu can say so instead of a row silently coming back.
+enum KillFailure: Error, Equatable {
+    case notPermitted   // EPERM: another user's process, or SIP-protected
+    case stillRunning   // survived SIGTERM and SIGKILL
+
+    var message: String {
+        switch self {
+        case .notPermitted: "not permitted"
+        case .stillRunning: "still running"
+        }
+    }
 }

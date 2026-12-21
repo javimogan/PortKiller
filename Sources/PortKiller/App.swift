@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.setActivationPolicy(.regular)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 560),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -35,10 +35,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // dev window keeps whatever size you last dragged it to.
         if Demo.isEnabled {
             window.title = "PortKiller"
-            window.setContentSize(NSSize(width: 460, height: 620))
+            window.setContentSize(NSSize(width: 480, height: 640))
         }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // `PORTKILLER_BACKGROUND=1` shows the window without taking focus, so scripted screenshots
+        // don't steal the keystrokes of whatever you're typing in at the time.
+        if ProcessInfo.processInfo.environment["PORTKILLER_BACKGROUND"] == "1" {
+            window.orderFrontRegardless()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         devWindow = window
     }
 
@@ -56,7 +62,14 @@ struct PortKillerApp: App {
             let system = SystemStats.sample()
             print(String(format: "system: cpu %.1f%%  ram %.0fMB (%.0f%%)",
                          system.cpuPercent, system.ramUsedMB, system.ramPercent))
-            for group in Scanner.scan() {
+            let groups: [ProcGroup]
+            do {
+                groups = try Scanner.scan()
+            } catch {
+                FileHandle.standardError.write(Data("scan failed: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            for group in groups {
                 let ports = group.ports.map { ":\($0)" }.joined(separator: " ")
                 print(String(format: "%@ %-16@ %-22@ cpu %5.1f%%  ram %6.0fMB  pids %d  %@ %@",
                              group.isDev ? "DEV " : "    ",
@@ -64,7 +77,8 @@ struct PortKillerApp: App {
                              group.project ?? "-",
                              group.cpu, group.rssMB, group.pids.count,
                              ports, [group.appBundle.map { "icon:\(($0 as NSString).lastPathComponent)" },
-                                     group.isProtected ? "[protected]" : nil]
+                                     group.isProtected ? "[protected]" : nil,
+                                     group.uptime.map { "up \(shortDuration($0))" }]
                                  .compactMap { $0 }.joined(separator: " ")))
             }
             exit(0)

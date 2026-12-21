@@ -1,17 +1,47 @@
 import Foundation
+import os
+
+let log = Logger(subsystem: "com.javimogan.portkiller", category: "scan")
 
 enum Shell {
-    static func run(_ path: String, _ args: [String]) -> String {
+    /// Runs a tool and returns its stdout, or nil if it could not be launched or had to be
+    /// stopped. A non-zero exit is not a failure: `lsof` exits 1 whenever it finds nothing.
+    ///
+    /// The timeout matters because `lsof` can block on an unresponsive network volume, and a scan
+    /// that never returns would leave the menu stuck on its loading state.
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 8) -> String? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = args
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return "" }
+        do {
+            try task.run()
+        } catch {
+            log.error("could not launch \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        let watchdog = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
+        watchdog.cancel()
+        if task.terminationReason == .uncaughtSignal {
+            log.error("\(path, privacy: .public) timed out after \(timeout)s")
+            return nil
+        }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+enum ScanError: LocalizedError {
+    case toolFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .toolFailed(let tool): "\(tool) didn't answer"
+        }
     }
 }
 
@@ -20,13 +50,19 @@ enum Scanner {
     // MARK: - Raw data
 
     /// `ps` for every process owned by the current user — root daemons can't be killed anyway.
-    static func processes() -> [RawProc] {
-        let uid = String(getuid())
-        let out = Shell.run("/bin/ps", ["-Ao", "pid=,ppid=,uid=,pcpu=,rss=,command="])
+    static func processes() throws -> [RawProc] {
+        guard let out = Shell.run("/bin/ps", ["-Ao", "pid=,ppid=,uid=,pcpu=,rss=,etime=,command="]) else {
+            throw ScanError.toolFailed("ps")
+        }
+        return parseProcesses(out, uid: getuid())
+    }
+
+    static func parseProcesses(_ out: String, uid: uid_t) -> [RawProc] {
+        let uid = String(uid)
         return out.split(separator: "\n").compactMap { line in
             var fields: [Substring] = []
             var rest = Substring(line)
-            for _ in 0..<5 {
+            for _ in 0..<6 {
                 rest = rest.drop(while: { $0 == " " })
                 guard let sp = rest.firstIndex(of: " ") else { return nil }
                 fields.append(rest[..<sp])
@@ -37,15 +73,39 @@ enum Scanner {
                   let pid = Int32(fields[0]), let ppid = Int32(fields[1]),
                   let cpu = Double(fields[3]), let rss = Double(fields[4]),
                   !command.isEmpty else { return nil }
-            return RawProc(pid: pid, ppid: ppid, cpu: cpu, rssKB: rss, command: command)
+            return RawProc(pid: pid, ppid: ppid, cpu: cpu, rssKB: rss,
+                           elapsed: parseElapsed(fields[5]) ?? 0, command: command)
         }
     }
 
-    /// pid -> listening TCP ports, plus which of those ports aren't bound to loopback only.
-    static func listeningPorts() -> (byPid: [Int32: [Int]], exposed: Set<Int>) {
-        let out = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+    /// `ps -o etime`: `[[dd-]hh:]mm:ss`.
+    static func parseElapsed<S: StringProtocol>(_ text: S) -> TimeInterval? {
+        var days = 0.0
+        var clock = Substring(text)
+        if let dash = clock.firstIndex(of: "-") {
+            guard let d = Double(clock[..<dash]) else { return nil }
+            days = d
+            clock = clock[clock.index(after: dash)...]
+        }
+        let parts = clock.split(separator: ":").map { Double($0) }
+        guard (2...3).contains(parts.count), parts.allSatisfy({ $0 != nil }) else { return nil }
+        let seconds = parts.reduce(0.0) { $0 * 60 + $1! }
+        return days * 86_400 + seconds
+    }
+
+    /// Listening TCP ports per pid, and which of each pid's ports aren't bound to loopback only.
+    static func listeningPorts() throws -> (byPid: [Int32: [Int]], exposed: [Int32: Set<Int>]) {
+        guard let out = Shell.run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]) else {
+            throw ScanError.toolFailed("lsof")
+        }
+        return parseListeningPorts(out)
+    }
+
+    /// Exposure is per process: two processes can bind the same port number, one on localhost
+    /// and one on every interface, and only the second is reachable from the network.
+    static func parseListeningPorts(_ out: String) -> (byPid: [Int32: [Int]], exposed: [Int32: Set<Int>]) {
         var result: [Int32: Set<Int>] = [:]
-        var exposed: Set<Int> = []
+        var exposed: [Int32: Set<Int>] = [:]
         var current: Int32?
         for line in out.split(separator: "\n") {
             switch line.first {
@@ -57,7 +117,7 @@ enum Scanner {
                       let port = Int(name[name.index(after: colon)...]) else { continue }
                 result[pid, default: []].insert(port)
                 let host = name[..<colon]
-                if !host.hasPrefix("127.") && host != "[::1]" { exposed.insert(port) }
+                if !host.hasPrefix("127.") && host != "[::1]" { exposed[pid, default: []].insert(port) }
             default: continue
             }
         }
@@ -66,9 +126,10 @@ enum Scanner {
 
     /// Working directory of the given pids, in one `lsof` call.
     static func workingDirs(for pids: [Int32]) -> [Int32: String] {
-        guard !pids.isEmpty else { return [:] }
-        let out = Shell.run("/usr/sbin/lsof",
-                            ["-a", "-d", "cwd", "-Fn", "-p", pids.map(String.init).joined(separator: ",")])
+        guard !pids.isEmpty,
+              let out = Shell.run("/usr/sbin/lsof",
+                                  ["-a", "-d", "cwd", "-Fn", "-p", pids.map(String.init).joined(separator: ",")])
+        else { return [:] }
         var result: [Int32: String] = [:]
         var current: Int32?
         for line in out.split(separator: "\n") {
@@ -83,12 +144,38 @@ enum Scanner {
 
     // MARK: - Classification
 
-    /// Processes we must never offer to kill in bulk: the editor, Claude, this app itself.
-    private static let protectedPatterns = [
-        "visual studio code.app", "/electron", "cursor.app", "windsurf.app",
-        "claude-code", ".claude/local", "anthropic-ai/claude", "mcp-server", "mcp_server",
-        "/mcp@", "-mcp", "portkiller", "/applications/claude.app", "language_server", "languageserver",
-        "copilot", "tsserver", "figma_agent"
+    /// What the patterns below are matched against: the command line with every path cut down to
+    /// the part that names a tool. Matching the raw command line meant a project's own folder
+    /// decided its label — anything under `~/Code/astro-site` was "Astro", even a Vite server —
+    /// and a folder called `portkiller` or `my-mcp` made everything inside it protected.
+    ///
+    /// A path keeps what follows its last `node_modules/` (the package and its entry point), and
+    /// otherwise only its last component (the executable or script). Lower-cased, with a trailing
+    /// space so needles like `"tsc "` also match at the very end.
+    static func normalized(_ command: String) -> String {
+        command.lowercased()
+            .split(separator: " ")
+            .map { token -> Substring in
+                guard token.contains("/") else { return token }
+                if let modules = token.range(of: "node_modules/", options: .backwards) {
+                    return token[modules.upperBound...]
+                }
+                return token.split(separator: "/").last ?? token
+            }
+            .joined(separator: " ") + " "
+    }
+
+    /// Apps whose whole tree is off limits for "kill all": the editor and Claude. Matched against
+    /// the full command line, since what identifies them is the bundle they run from.
+    private static let protectedBundles = [
+        "visual studio code.app", "cursor.app", "windsurf.app", "/applications/claude.app",
+        "/.claude/local/"
+    ]
+
+    /// Tools the editor and Claude run in the background, matched against the normalized command.
+    private static let protectedTools = [
+        "claude-code", "@anthropic-ai/claude", "mcp-server", "mcp_server", "mcp@", "-mcp",
+        "language_server", "languageserver", "copilot", "tsserver", "figma_agent"
     ]
 
     /// Long-running apps that happen to hold a port but are not dev servers.
@@ -98,10 +185,10 @@ enum Scanner {
         "dropbox", "controlcenter", "rapportd", "sharingd", "airplay", "steam"
     ]
 
-    /// (needle in command, label, SF Symbol). First match wins, so order matters.
-    private static let rules: [(String, String, String)] = [
+    /// (needle in the normalized command, label, SF Symbol). First match wins, so order matters.
+    static let rules: [(String, String, String)] = [
         ("next-server",       "Next.js",        "n.square.fill"),
-        ("/next/dist",        "Next.js",        "n.square.fill"),
+        ("next/dist",         "Next.js",        "n.square.fill"),
         ("next dev",          "Next.js",        "n.square.fill"),
         ("next start",        "Next.js",        "n.square.fill"),
         ("nuxt",              "Nuxt",           "leaf.fill"),
@@ -190,17 +277,18 @@ enum Scanner {
     }
 
     /// Index of the first matching rule — i.e. how specific the match is. Lower wins.
-    private static func ruleIndex(_ command: String) -> Int? {
+    static func ruleIndex(_ command: String) -> Int? {
         // Metro, Next and webpack all farm work out to jest-worker: that doesn't make them Jest.
-        let c = command.lowercased().replacingOccurrences(of: "jest-worker", with: "")
-        if isShell(command) || notDevPatterns.contains(where: c.contains) { return nil }
+        let c = normalized(command).replacingOccurrences(of: "jest-worker", with: "")
+        if isShell(command) || notDevPatterns.contains(where: command.lowercased().contains) { return nil }
         return rules.firstIndex { c.contains($0.0) }
     }
 
-    private static func classify(_ command: String) -> (isDev: Bool, label: String, icon: String) {
-        let c = command.lowercased()
+    static func classify(_ command: String) -> (isDev: Bool, label: String, icon: String) {
         if isShell(command) { return (false, exeName(command), "terminal") }
-        if notDevPatterns.contains(where: c.contains) { return (false, exeName(command), "app.dashed") }
+        if notDevPatterns.contains(where: command.lowercased().contains) {
+            return (false, exeName(command), "app.dashed")
+        }
         if let index = ruleIndex(command) {
             return (true, rules[index].1, rules[index].2)
         }
@@ -213,14 +301,18 @@ enum Scanner {
         return (false, exeName(command), "app.dashed")
     }
 
-    private static func exeName(_ command: String) -> String {
+    static func exeName(_ command: String) -> String {
         let exe = command.split(separator: " ").first.map(String.init) ?? command
         return (exe as NSString).lastPathComponent
     }
 
-    private static func isProtected(_ command: String) -> Bool {
-        let c = command.lowercased()
-        return protectedPatterns.contains(where: c.contains)
+    static func isProtected(_ command: String) -> Bool {
+        let full = command.lowercased()
+        if protectedBundles.contains(where: full.contains) { return true }
+        let exe = exeName(command).lowercased()
+        if exe == "portkiller" || exe == "electron" { return true }
+        let tools = normalized(command)
+        return protectedTools.contains(where: tools.contains)
     }
 
     /// The .app this pid runs from, if any, so the row can show the real system icon.
@@ -243,15 +335,32 @@ enum Scanner {
     // MARK: - Grouping
 
     /// Build the list shown in the menu: dev trees first, then anything else holding a port.
-    static func scan() -> [ProcGroup] {
+    static func scan() throws -> [ProcGroup] {
         if Demo.isEnabled { return Demo.groups }
-        let rows = processes()
-        let (ports, exposed) = listeningPorts()
-        let byPid = Dictionary(uniqueKeysWithValues: rows.map { ($0.pid, $0) })
+        let rows = try processes()
+        let (ports, exposed) = try listeningPorts()
+        var groups = group(rows: rows, ports: ports, exposed: exposed,
+                           ownPid: ProcessInfo.processInfo.processIdentifier,
+                           appBundle: appBundle(for:))
+        // Only the roots need a cwd, so one lsof call covers the whole list.
+        let dirs = workingDirs(for: groups.map(\.id))
+        for index in groups.indices { groups[index].cwd = dirs[groups[index].id] }
+        // Sorted again now that the folders are known: they are the tie-break between instances.
+        return ordered(groups)
+    }
+
+    /// The pure part of a scan, so it can be tested against fixed `ps` and `lsof` output.
+    static func group(rows: [RawProc],
+                      ports: [Int32: [Int]],
+                      exposed: [Int32: Set<Int>],
+                      ownPid: Int32,
+                      now: Date = Date(),
+                      appBundle: (Int32) -> String? = { _ in nil }) -> [ProcGroup] {
+        var byPid: [Int32: RawProc] = [:]
+        for row in rows { byPid[row.pid] = row }
         var children: [Int32: [Int32]] = [:]
         for row in rows { children[row.ppid, default: []].append(row.pid) }
 
-        let ownPid = ProcessInfo.processInfo.processIdentifier
         var ownAncestors: Set<Int32> = []
         var walk = ownPid
         while let row = byPid[walk], row.ppid > 1 { ownAncestors.insert(row.ppid); walk = row.ppid }
@@ -273,7 +382,9 @@ enum Scanner {
             var top = pid
             var current = pid
             var direct = true
-            while let row = byPid[current], row.ppid > 1, let parent = byPid[row.ppid] {
+            var seen: Set<Int32> = [pid]
+            while let row = byPid[current], row.ppid > 1, let parent = byPid[row.ppid],
+                  seen.insert(parent.pid).inserted {
                 let protected = isProtected(parent.command)
                 if !direct && protected { break }
                 if (dev.contains(parent.pid) && !protected) || (direct && interesting.contains(parent.pid)) {
@@ -317,12 +428,13 @@ enum Scanner {
 
             // A plain app (Spotify, the editor) is better named and drawn by its bundle; a dev
             // tool launched from inside one (VS Code's terminal) keeps its own name and symbol.
-            let bundle = appBundle(for: rootPid)
+            let bundle = appBundle(rootPid)
             if let bundle, !info.isDev {
                 info.label = bundleName(bundle)
             }
 
             let treePorts = Set(tree.flatMap { ports[$0] ?? [] })
+            let treeExposed = tree.reduce(into: Set<Int>()) { $0.formUnion(exposed[$1] ?? []) }
 
             groups.append(ProcGroup(
                 id: rootPid,
@@ -332,38 +444,66 @@ enum Scanner {
                 command: row.command,
                 cwd: nil,
                 ports: treePorts.sorted(),
-                exposedPorts: treePorts.intersection(exposed),
+                exposedPorts: treeExposed,
                 cpu: members.reduce(0) { $0 + $1.cpu },
                 rssMB: members.reduce(0) { $0 + $1.rssKB } / 1024,
                 pids: tree,
                 isProtected: protected,
-                isDev: info.isDev
+                isDev: info.isDev,
+                startedAt: now.addingTimeInterval(-row.elapsed)
             ))
         }
 
-        // Only the roots need a cwd, so one lsof call covers the whole list.
-        let dirs = workingDirs(for: groups.map(\.id))
-        for index in groups.indices { groups[index].cwd = dirs[groups[index].id] }
+        return ordered(groups)
+    }
 
-        return groups.sorted {
+    /// A stable order: CPU changes on every refresh, and rows that swap places every few seconds
+    /// can't be clicked. Same tool together, then by project folder, then by pid.
+    static func ordered(_ groups: [ProcGroup]) -> [ProcGroup] {
+        groups.sorted {
             if $0.isDev != $1.isDev { return $0.isDev }
-            if $0.cpu != $1.cpu { return $0.cpu > $1.cpu }
-            return $0.label < $1.label
+            if $0.label != $1.label { return $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+            if ($0.cwd ?? "") != ($1.cwd ?? "") { return ($0.cwd ?? "") < ($1.cwd ?? "") }
+            return $0.id < $1.id
         }
     }
 
     // MARK: - Killing
 
-    /// SIGTERM the whole tree (deepest first), then SIGKILL whatever is still alive.
-    static func kill(pids: [Int32]) {
+    /// When the process started, from the kernel: a pid plus its start time names one process,
+    /// whereas a bare pid may have been handed to something else by the time we come back to it.
+    static func startTime(of pid: Int32) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    }
+
+    /// SIGTERM the whole tree (deepest first), then SIGKILL whatever is still the same process
+    /// 2.5s later. `force` skips straight to SIGKILL.
+    ///
+    /// Returns `.notPermitted` when the root itself refused the signal; anything else is judged
+    /// later, by whether the root is still there on the next scans.
+    @discardableResult
+    static func kill(pids: [Int32], force: Bool = false) -> KillFailure? {
         // Demo pids are made up, and a made-up pid can belong to a real process.
-        guard !Demo.isEnabled else { return }
+        guard !Demo.isEnabled else { return nil }
         let ordered = Array(pids.reversed())
-        for pid in ordered { Darwin.kill(pid, SIGTERM) }
+        let identities = ordered.map { ($0, startTime(of: $0)) }
+        var rootRefused = false
+        for pid in ordered where Darwin.kill(pid, force ? SIGKILL : SIGTERM) != 0 {
+            if errno == EPERM && pid == pids.first { rootRefused = true }
+        }
+        if rootRefused {
+            log.error("kill \(pids.first ?? 0): not permitted")
+            return .notPermitted
+        }
+        guard !force else { return nil }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
-            for pid in ordered where Darwin.kill(pid, 0) == 0 {
+            for (pid, started) in identities where started != nil && startTime(of: pid) == started {
                 Darwin.kill(pid, SIGKILL)
             }
         }
+        return nil
     }
 }

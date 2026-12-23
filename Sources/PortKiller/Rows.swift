@@ -16,6 +16,8 @@ extension EnvironmentValues {
 enum RowKey {
     static func process(_ group: ProcGroup) -> String { "p\(group.id)" }
     static func app(_ app: AppEntry) -> String { "a\(app.label)" }
+    static func disk(_ category: DiskCategory) -> String { "c\(category.id)" }
+    static func disk(_ item: DiskItem) -> String { "d\(item.id)" }
     static func port(_ entry: PortEntry) -> String { "n\(entry.id)" }
 }
 

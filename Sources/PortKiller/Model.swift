@@ -32,6 +32,18 @@ struct ProcGroup: Identifiable, Equatable {
         guard let cwd, cwd != NSHomeDirectory(), cwd != "/" else { return nil }
         return (cwd as NSString).lastPathComponent
     }
+
+    /// What the list shows unless asked for everything: dev tools, plus programs of your own that
+    /// hold a port (a compiled server has no name to recognise). Not apps, not macOS, not the editor.
+    var isMine: Bool {
+        guard !isProtected else { return false }
+        if isDev { return true }
+        let path = command.lowercased()
+        return appBundle == nil && !ProcGroup.systemPaths.contains(where: path.hasPrefix)
+            && !path.contains(".app/") && !path.contains("/library/application support/")
+    }
+    private static let systemPaths = ["/system/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/library/", "/sbin/"]
+
     var childCount: Int { max(0, pids.count - 1) }
 
     /// Databases and caches speak their own protocol: opening them in a browser is an error page.
@@ -46,7 +58,7 @@ struct ProcGroup: Identifiable, Equatable {
 
 /// The ways of looking at the same scan. Raw values are what gets stored in preferences.
 enum ListTab: String, CaseIterable, Identifiable {
-    case processes, apps, ports
+    case processes, apps, ports, disk
 
     var id: String { rawValue }
     var title: String {
@@ -54,6 +66,7 @@ enum ListTab: String, CaseIterable, Identifiable {
         case .processes: "Processes"
         case .apps: "Apps"
         case .ports: "Ports"
+        case .disk: "Disk"
         }
     }
 }

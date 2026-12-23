@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MenuView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var disk = DiskState.shared
     @State private var confirmKillAll = false
     @State private var confirmReset: Task<Void, Never>?
     @State private var listHeight: CGFloat = 240
@@ -19,7 +20,7 @@ struct MenuView: View {
             Divider()
             footer
         }
-        .frame(width: 480)
+        .frame(width: 540)
         .background { shortcuts }
         .animation(.easeOut(duration: 0.15), value: state.selection)
         .animation(.easeOut(duration: 0.2), value: state.notice)
@@ -29,6 +30,7 @@ struct MenuView: View {
         .focusEffectDisabled()
         .onAppear {
             state.startPolling()
+            if state.tab == .disk { disk.scanIfNeeded() }
             // The popover's window becomes key a moment after the view appears.
             DispatchQueue.main.async { searchFocused = true }
         }
@@ -40,7 +42,12 @@ struct MenuView: View {
             cancelKillAll()
         }
         // "Sure?" must mean the list you're looking at, not the one from before a search.
-        .onChange(of: state.tab) { cursor = nil; cancelKillAll() }
+        .onChange(of: state.tab) {
+            cursor = nil
+            cancelKillAll()
+            if state.tab == .disk { disk.scanIfNeeded() }
+        }
+        .onChange(of: disk.selection) { cancelKillAll() }
         .onChange(of: state.search) { cursor = nil; cancelKillAll() }
         .onChange(of: state.killable.map(\.id)) { cancelKillAll() }
         .onChange(of: rowKeys) { if let cursor, !rowKeys.contains(cursor) { self.cursor = nil } }
@@ -66,7 +73,7 @@ struct MenuView: View {
                         .controlSize(.small)
                         .scaleEffect(0.65)
                 } else {
-                    Button { state.refresh(manual: true) } label: {
+                    Button(action: refresh) {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .semibold))
                     }
@@ -91,26 +98,31 @@ struct MenuView: View {
         case .processes: state.visible.count
         case .apps: state.apps.count
         case .ports: state.portEntries.count
+        case .disk: 0
         }
+    }
+
+    private func refresh() {
+        if state.tab == .disk { disk.scan() } else { state.refresh(manual: true) }
     }
 
     private var toolbar: some View {
         HStack(spacing: 8) {
             Picker("View", selection: $state.tab) {
                 ForEach(ListTab.allCases) { tab in
-                    Text("\(tab.title) \(count(of: tab))").tag(tab)
+                    Text(tab == .disk ? tab.title : "\(tab.title) \(count(of: tab))").tag(tab)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            .help("⌘1 Processes · ⌘2 Apps · ⌘3 Ports")
+            .help("⌘1 Processes · ⌘2 Apps · ⌘3 Ports · ⌘4 Disk")
 
             HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                TextField("Name, project, port…", text: $state.search)
+                TextField(state.tab == .disk ? "Project, tool…" : "Name, port…", text: $state.search)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($searchFocused)
@@ -149,6 +161,47 @@ struct MenuView: View {
 
     @ViewBuilder
     private var content: some View {
+        if state.tab == .disk {
+            diskContent
+        } else {
+            processContent
+        }
+    }
+
+    private var diskSections: [DiskState.Section] { disk.sections(matching: state.search) }
+
+    /// A search opens every category it finds something in.
+    private func isOpen(_ section: DiskState.Section) -> Bool {
+        disk.expanded.contains(section.category) || !state.search.isEmpty
+    }
+
+    @ViewBuilder
+    private var diskContent: some View {
+        DiskSummary(disk: disk)
+        Divider()
+        let sections = diskSections
+        if sections.isEmpty && disk.isScanning {
+            placeholder {
+                ProgressView().controlSize(.small)
+            } title: {
+                "Looking for space to free…"
+            } detail: {
+                "Nothing is deleted until you say so"
+            }
+        } else {
+            list(isEmpty: sections.isEmpty) {
+                ForEach(sections) { section in
+                    DiskCategoryRow(section: section, disk: disk)
+                    if isOpen(section) {
+                        ForEach(section.items) { DiskItemRow(item: $0, disk: disk) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var processContent: some View {
         switch state.phase {
         case .loading where state.groups.isEmpty:
             loadingState
@@ -174,6 +227,7 @@ struct MenuView: View {
                         PortRow(entry: entry)
                     }
                 }
+            case .disk: EmptyView()
             }
         }
     }
@@ -237,7 +291,7 @@ struct MenuView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if let port = state.searchedPort {
+        if state.tab != .disk, let port = state.searchedPort {
             if let holder = holder(of: port) {
                 placeholder {
                     Image(systemName: "eye.slash")
@@ -272,13 +326,23 @@ struct MenuView: View {
             } detail: {
                 "Nothing here matches “\(state.search)”"
             }
+        } else if state.tab == .disk {
+            placeholder {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.tertiary)
+            } title: {
+                "Nothing to clean up"
+            } detail: {
+                "No developer leftovers worth deleting"
+            }
         } else {
             placeholder {
                 Image(systemName: "moon.zzz.fill")
                     .font(.system(size: 22))
                     .foregroundStyle(.tertiary)
             } title: {
-                state.tab == .ports ? "No open ports" : "Nothing running"
+                state.tab == .ports ? "None of your apps has a port open" : "Nothing of yours is running"
             } detail: {
                 "Your battery thanks you"
             }
@@ -337,7 +401,7 @@ struct MenuView: View {
     /// The Ports tab lists system processes whatever "Show all" says, so "Kill all" stays out of
     /// it. Selecting rows there still works.
     private var offersKillAll: Bool {
-        state.tab != .ports && !state.killable.isEmpty
+        state.tab != .ports && state.tab != .disk && !state.killable.isEmpty
     }
 
     private var footer: some View {
@@ -345,21 +409,32 @@ struct MenuView: View {
             if let notice = state.notice {
                 NoticeView(notice: notice) { state.dismissNotice() }
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
-            } else if state.tab == .ports {
-                Text("Every port your user holds")
+            } else if state.tab == .disk {
+                Text(diskHint.text)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(diskHint.isWarning ? Color.orange : Color.secondary)
+                    .lineLimit(2)
+                    .help(diskHint.text)
             } else {
-                Toggle("Show all", isOn: $state.showAll)
+                Toggle(state.showAll || state.hiddenCount == 0 ? "Show all" : "Show all (\(state.hiddenCount) hidden)",
+                       isOn: $state.showAll)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .pointerCursor()
-                    .help("Includes system and editor processes that merely hold a port")
+                    .help("Adds macOS, other apps and your editor")
             }
 
             Spacer(minLength: 4)
 
-            if offersKillAll || !state.selected.isEmpty {
+            if state.tab == .disk {
+                Button(freeTitle, action: freeButtonPressed)
+                    .controlSize(.small)
+                    .tint(.red)
+                    .buttonStyle(.borderedProminent)
+                    .pointerCursor()
+                    .disabled(disk.isScanning || disk.cleaning != nil || diskSelected.isEmpty)
+                    .help("Deletes what's ticked for good, without going through the Trash (⌘⌫)")
+            } else if offersKillAll || !state.selected.isEmpty {
                 Button(killTitle, action: killButtonPressed)
                     .controlSize(.small)
                     .tint(.red)
@@ -373,6 +448,33 @@ struct MenuView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .frame(minHeight: 40)
+    }
+
+    private var diskSelected: [DiskItem] { disk.selected(matching: state.search) }
+
+    private var diskHint: (text: String, isWarning: Bool) {
+        if let warning = diskSelected.compactMap(\.warning).first { return (warning, true) }
+        return ("Deleted for good, not moved to the Trash", false)
+    }
+
+    private var freeTitle: String {
+        if let cleaning = disk.cleaning { return "Deleting \(cleaning.done) of \(cleaning.total)…" }
+        let items = diskSelected
+        guard !items.isEmpty else { return "Free Up Space" }
+        return confirmKillAll
+            ? "Delete \(items.count) \(items.count == 1 ? "Item" : "Items")?"
+            : "Free \(diskSize(items.reduce(0) { $0 + $1.bytes }))"
+    }
+
+    private func freeButtonPressed() {
+        let items = diskSelected
+        guard !items.isEmpty, !disk.isScanning, disk.cleaning == nil else { return }
+        if confirmKillAll {
+            cancelKillAll()
+            disk.clean(items)
+        } else {
+            askToConfirm()
+        }
     }
 
     private var settingsMenu: some View {
@@ -410,13 +512,17 @@ struct MenuView: View {
             cancelKillAll()
             state.killAll()
         } else {
-            confirmKillAll = true
-            confirmReset?.cancel()
-            confirmReset = Task {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                confirmKillAll = false
-            }
+            askToConfirm()
+        }
+    }
+
+    private func askToConfirm() {
+        confirmKillAll = true
+        confirmReset?.cancel()
+        confirmReset = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            confirmKillAll = false
         }
     }
 
@@ -434,6 +540,9 @@ struct MenuView: View {
         case .processes: state.visible.map(RowKey.process)
         case .apps: state.apps.map(RowKey.app)
         case .ports: state.portEntries.map(RowKey.port)
+        case .disk: diskSections.flatMap { section in
+            [RowKey.disk(section.category)] + (isOpen(section) ? section.items.map { RowKey.disk($0) } : [])
+        }
         }
     }
 
@@ -448,6 +557,7 @@ struct MenuView: View {
         case .ports:
             return state.portEntries.filter { RowKey.port($0) == cursor && !$0.group.isProtected }
                 .map(\.group)
+        case .disk: return []
         }
     }
 
@@ -460,6 +570,16 @@ struct MenuView: View {
     }
 
     private func toggleCursorRow() -> KeyPress.Result {
+        if state.tab == .disk {
+            for section in diskSections {
+                if RowKey.disk(section.category) == cursor { disk.toggle(section); return .handled }
+                if let item = section.items.first(where: { RowKey.disk($0) == cursor }) {
+                    disk.toggle(item)
+                    return .handled
+                }
+            }
+            return .ignored
+        }
         let targets = cursorTargets
         guard !targets.isEmpty else { return .ignored }
         state.toggleSelection(targets.map(\.id))
@@ -481,7 +601,9 @@ struct MenuView: View {
     }
 
     private func killFromKeyboard() {
-        if !state.selected.isEmpty {
+        if state.tab == .disk {
+            freeButtonPressed()
+        } else if !state.selected.isEmpty {
             state.killSelected()
         } else {
             state.kill(cursorTargets)
@@ -492,7 +614,7 @@ struct MenuView: View {
     /// field has focus, which a key handler on the list would not.
     private var shortcuts: some View {
         Group {
-            Button("Refresh") { state.refresh(manual: true) }
+            Button("Refresh", action: refresh)
                 .keyboardShortcut("r")
             Button("Search") { searchFocused = true }
                 .keyboardShortcut("f")
@@ -502,13 +624,16 @@ struct MenuView: View {
                 .keyboardShortcut("2")
             Button("Ports") { state.tab = .ports }
                 .keyboardShortcut("3")
+            Button("Disk") { state.tab = .disk }
+                .keyboardShortcut("4")
             // With text in the field, ⌘A and ⌘⌫ keep their text-editing meaning.
             Button("Select All") { state.selectAllListed() }
                 .keyboardShortcut("a")
-                .disabled(!state.search.isEmpty)
+                .disabled(!state.search.isEmpty || state.tab == .disk)
             Button("Kill Selected") { killFromKeyboard() }
                 .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(state.selected.isEmpty && cursorTargets.isEmpty)
+                .disabled(state.tab == .disk ? !state.search.isEmpty || diskSelected.isEmpty
+                          : state.selected.isEmpty && cursorTargets.isEmpty)
         }
         .opacity(0)
         .frame(width: 0, height: 0)

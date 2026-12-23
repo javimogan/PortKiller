@@ -30,8 +30,10 @@ final class AppState: ObservableObject {
     @Published private(set) var isManualRefresh = false
     @Published private(set) var notice: Notice?
 
-    @Published var showAll = UserDefaults.standard.bool(forKey: "showAll") {
-        didSet { UserDefaults.standard.set(showAll, forKey: "showAll") }
+    /// Not the old "showAll" key, from before this covered Ports too: a "Show all" ticked for the old
+    /// list would otherwise keep everyone else's processes in the new one.
+    @Published var showAll = UserDefaults.standard.bool(forKey: "showEverything") {
+        didSet { UserDefaults.standard.set(showAll, forKey: "showEverything") }
     }
 
     @Published var tab = ListTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .processes {
@@ -61,7 +63,12 @@ final class AppState: ObservableObject {
     // MARK: - What's listed
 
     var visible: [ProcGroup] {
-        (showAll ? groups : groups.filter { $0.isDev && !$0.isProtected }).filter(matchesSearch)
+        (showAll ? groups : groups.filter(\.isMine)).filter(matchesSearch)
+    }
+    /// How many entries "Show all" would add to the current tab.
+    var hiddenCount: Int {
+        let hidden = groups.filter { !$0.isMine }
+        return tab == .ports ? hidden.reduce(0) { $0 + $1.ports.count } : hidden.count
     }
     var totalCPU: Double { visible.reduce(0) { $0 + $1.cpu } }
     var totalRAM: Double { visible.reduce(0) { $0 + $1.rssMB } }
@@ -79,11 +86,12 @@ final class AppState: ObservableObject {
             }
     }
 
-    /// Ignores "Show all" on purpose. This tab answers "who is on port 5000?", and the answer may
-    /// well be a system process that isn't a dev tool.
+    /// Yours only, until you search: "who is on port 5000?" has to find the answer even when it
+    /// is a system process that isn't a dev tool.
     var portEntries: [PortEntry] {
         let query = searchQuery
         return groups
+            .filter { showAll || !query.isEmpty || $0.isMine }
             .flatMap { group in group.ports.map { PortEntry(port: $0, group: group) } }
             .filter { query.isEmpty || String($0.port).contains(query) || groupMatches($0.group, query) }
             .sorted { ($0.port, $0.group.id) < ($1.port, $1.group.id) }
@@ -98,6 +106,7 @@ final class AppState: ObservableObject {
         case .ports:
             var seen: Set<Int32> = []
             return portEntries.map(\.group).filter { seen.insert($0.id).inserted }
+        case .disk: return []
         }
     }
 
@@ -284,7 +293,7 @@ final class AppState: ObservableObject {
         return labels.count == 1 ? "\(groups.count) \(groups[0].label) instances" : "\(groups.count) processes"
     }
 
-    private func show(_ kind: Notice.Kind, _ text: String) {
+    func show(_ kind: Notice.Kind, _ text: String) {
         notice = Notice(kind: kind, text: text)
         noticeTask?.cancel()
         noticeTask = Task {

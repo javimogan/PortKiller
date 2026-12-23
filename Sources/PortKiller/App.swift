@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.setActivationPolicy(.regular)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 560),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // dev window keeps whatever size you last dragged it to.
         if Demo.isEnabled {
             window.title = "PortKiller"
-            window.setContentSize(NSSize(width: 480, height: 640))
+            window.setContentSize(NSSize(width: 540, height: 640))
         }
         // `PORTKILLER_BACKGROUND=1` shows the window without taking focus, so scripted screenshots
         // don't steal the keystrokes of whatever you're typing in at the time.
@@ -57,6 +57,25 @@ struct PortKillerApp: App {
     @StateObject private var state = AppState.shared
 
     init() {
+        // `PortKiller --disk` prints what the Disk tab would list. It never deletes.
+        if CommandLine.arguments.contains("--disk") {
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                var items: [DiskItem] = []
+                for await event in DiskScanner.scan() {
+                    if case .measured(let item) = event, item.bytes >= DiskScanner.minimumBytes { items.append(item) }
+                }
+                for item in items.sorted(by: { ($0.category.rawValue, $1.bytes) < ($1.category.rawValue, $0.bytes) }) {
+                    print([item.recommended && item.busy == nil ? "[x]" : "[ ]", item.category.rawValue,
+                           diskSize(item.bytes), item.name, item.detail, item.busy ?? "",
+                           item.lastUsed.map { shortDuration(Date().timeIntervalSince($0)) } ?? ""]
+                        .joined(separator: " | "))
+                }
+                done.signal()
+            }
+            done.wait()
+            exit(0)
+        }
         // `PortKiller --list` prints what the menu would show. Handy for debugging detection.
         if CommandLine.arguments.contains("--list") {
             let system = SystemStats.sample()

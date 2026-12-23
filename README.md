@@ -42,7 +42,10 @@ outright, so you can still change your mind from the Trash.
 
 ## What it shows
 
-Three tabs over the same scan, plus a search box that filters by name, project, port or PID.
+Only what's yours: dev tools, Docker, and programs of your own that hold a port. macOS, other
+apps and your editor stay out until you tick **Show all**, which says how many it is hiding.
+
+Three tabs over the same scan, a fourth for [disk space](#freeing-disk-space), plus a search box that filters by name, project, port or PID.
 The search box has focus as soon as the menu opens: type `3000` and you see who holds it — or
 that the port is free.
 
@@ -50,8 +53,8 @@ that the port is free.
   while you aim at it
 - **Apps** — every copy of a tool together: three Vite projects are one row with three
   instances, which you can kill together or one at a time
-- **Ports** — every port your user holds, sorted by number, with who owns it. This is the one
-  for "address already in use", so it also lists what **Show all** would hide
+- **Ports** — your ports, sorted by number, with who owns each. This is the one for "address
+  already in use", so searching here also finds what **Show all** would hide
 
 Each row is a **process tree**, not a process: `pnpm dev` and the `next-server` it spawned
 are one "Next.js" entry, and killing it takes the children with it.
@@ -71,8 +74,35 @@ icon for, get their brand colour instead.
 
 Only processes owned by your user are listed — root daemons can't be killed anyway. Your
 editor, Claude and MCP servers are marked 🔒 and left out of **Kill all**, though you can
-still kill them one at a time from **Processes** with **Show all** on. The **Ports** tab, which
-lists them whatever that checkbox says, has no **Kill all** and no `×` on those rows.
+still kill them one at a time from **Processes** with **Show all** on. The **Ports** tab
+has no **Kill all** and no `×` on those rows.
+
+## Freeing disk space
+
+The **Disk** tab finds what development leaves behind and says what each thing would give back.
+Tick whole categories, or open one and choose.
+
+| Category | What's in it |
+|---|---|
+| node_modules | Every project's, including forgotten ones and agent worktrees |
+| Build output | `.next`, `Pods`, `target`, `.build`, Android intermediates… |
+| Xcode | Derived data per project, device support, archives |
+| iOS simulators | Contents of each simulator, and the iOS versions installed |
+| Android and Gradle | Gradle caches, emulators, system images |
+| Package caches | npm, npx, pnpm, CocoaPods, Homebrew, pip, Cargo… |
+| Docker | Build cache and unused images, while Docker is running. Never volumes |
+| App caches | `~/Library/Caches` and `~/.cache`, except Apple's |
+
+- **Already ticked** is what comes back by itself, plus the dependencies and builds of projects
+  untouched for 30 days. Dependencies without a lockfile are left for you to decide
+- **⚠️ is never ticked for you**: simulators, emulators, archives and Docker images can hold
+  things that don't come back
+- **🔒 is in use**: the project is running, Xcode is open, the simulator is on. It is checked
+  again right before deleting
+- Deleting is **permanent**: going through the Trash would free nothing. The button asks twice
+
+Sizes are blocks on disk, and files hard-linked from elsewhere don't count. Copies that APFS
+shares between folders do, so pnpm and Bun projects may give back less than shown.
 
 ## Interacting
 
@@ -94,9 +124,9 @@ then says what happened — `Stopped Next.js · freed 1.2 GB`, or why it couldn'
 | Type | Filters the list; a bare port number tells you whether it's free |
 | `↑` `↓` | Moves through the rows |
 | `Return` | Selects or deselects the row you're on |
-| `⌘⌫` | Kills the selection, or the row you're on |
+| `⌘⌫` | Kills the selection, or the row you're on. In **Disk**, press twice to delete what's ticked |
 | `⌘A` | Selects everything listed (with an empty search) |
-| `⌘1` `⌘2` `⌘3` | Processes, Apps, Ports |
+| `⌘1` `⌘2` `⌘3` `⌘4` | Processes, Apps, Ports, Disk |
 | `⌘R` | Refreshes now |
 | `Esc` | Clears the search, then the selection, then closes the menu |
 
@@ -132,7 +162,8 @@ of `MenuView.swift`.
 ```bash
 swift test                          # parsing, classification and grouping against fixed ps/lsof output
 .build/release/PortKiller --list    # prints what the menu would show
-./release.sh 1.3                    # drag-to-Applications DMG in dist/
+.build/release/PortKiller --disk    # prints what the Disk tab would list; never deletes
+./release.sh 1.4                    # drag-to-Applications DMG in dist/
 ```
 
 `release.sh` signs with the **Developer ID Application** certificate, notarises the app,

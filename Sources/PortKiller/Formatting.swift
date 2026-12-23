@@ -24,6 +24,11 @@ func memoryText(_ mb: Double) -> String {
     return "\(size) · \(percent)"
 }
 
+/// Disk space the way Finder writes it, in thousands.
+func diskSize(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
 /// "3d", "5h", "12m": short enough to sit next to a name.
 func shortDuration(_ seconds: TimeInterval) -> String {
     switch seconds {

@@ -37,6 +37,30 @@ enum Demo {
               appBundle: "/System/Library/CoreServices/ControlCenter.app", isDev: false),
     ]
 
+    static let volume: (free: Int64, total: Int64) = (38_400_000_000, 494_380_000_000)
+
+    static let diskItems: [DiskItem] = [
+        disk(.modules, "acme-legacy", "node_modules", 1_840, days: 212, recommended: true),
+        disk(.modules, "acme-landing", "node_modules", 960, days: 74, recommended: true),
+        disk(.modules, "acme-storefront", "node_modules", 1_420, days: 0, busy: "Project is running"),
+        disk(.builds, "acme-legacy", ".next", 730, days: 212, recommended: true),
+        disk(.xcode, "AcmeApp", "Derived data", 9_600, days: 3, recommended: true),
+        disk(.simulators, "iPhone 18 Pro", "iOS 27.0 · resets it, keeps the simulator", 6_200, days: 9,
+             warning: "Apps and data inside reset simulators are lost"),
+        disk(.android, "Gradle caches", "Downloaded again by the next build", 7_900, days: 12, recommended: true),
+        disk(.packages, "npm", "~/.npm/_cacache", 2_300, days: 0, recommended: true),
+        disk(.docker, "Build cache", "Back with the next docker build", 4_100, days: nil, recommended: true),
+    ]
+
+    private static func disk(_ category: DiskCategory, _ name: String, _ detail: String, _ megabytes: Int64,
+                             days: Double?, warning: String? = nil, recommended: Bool = false,
+                             busy: String? = nil) -> DiskItem {
+        DiskItem(id: "demo:\(category.rawValue):\(name)", category: category, name: name, detail: detail,
+                 action: .remove([]), bytes: megabytes * 1_000_000,
+                 lastUsed: days.map { Date().addingTimeInterval(-$0 * 86_400 - 60) },
+                 warning: warning, recommended: recommended, busy: busy)
+    }
+
     private static func group(pid: Int32, label: String, icon: String, project: String?,
                               ports: [Int], exposed: Set<Int> = [], cpu: Double, ram: Double,
                               children: Int, command: String, appBundle: String? = nil,

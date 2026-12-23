@@ -244,6 +244,7 @@ enum Scanner {
         ("com.docker",        "Docker",         "shippingbox.fill"),
         ("colima",            "Colima",         "shippingbox.fill"),
         ("ollama",            "Ollama",         "brain"),
+        ("adb ",              "Android adb",    "candybarphone"),
         ("gradle",            "Gradle",         "hammer.fill"),
         ("npm run",           "npm",            "terminal.fill"),
         ("pnpm",              "pnpm",           "terminal.fill"),
